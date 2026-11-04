@@ -172,7 +172,7 @@ input:focus-visible {
   flex: 0 0 56px;
   align-items: center;
   border-bottom: 1px solid var(--border);
-  padding: 0 16px 0 78px;
+  padding: 0 16px 0 88px;
   background: color-mix(in oklab, var(--background) 92%, transparent);
 }
 
@@ -1055,7 +1055,7 @@ body {
 }
 
 .dashboard-topbar__brand .agent-deck-mark {
-  width: 56px;
+  width: 44px;
   height: auto;
   padding-left: 0;
 }
@@ -1189,7 +1189,7 @@ body {
   height: 56px;
   flex-basis: 56px;
   gap: 12px;
-  padding: 0 var(--workspace-gutter) 0 78px;
+  padding: 0 var(--workspace-gutter) 0 88px;
   background: color-mix(in oklab, var(--sidebar) 88%, transparent);
   backdrop-filter: blur(18px);
 }
@@ -1728,7 +1728,7 @@ body {
   }
 
   .dashboard-topbar {
-    padding: 0 var(--workspace-gutter) 0 78px;
+    padding: 0 var(--workspace-gutter) 0 88px;
   }
 
   .dashboard-workspace {
@@ -1740,7 +1740,7 @@ body {
 
 @media (max-width: 760px) {
   .dashboard-topbar {
-    padding: 0 var(--workspace-gutter) 0 78px;
+    padding: 0 var(--workspace-gutter) 0 88px;
   }
 
   .dashboard-topbar__brand,
