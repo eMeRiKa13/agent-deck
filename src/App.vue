@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { CircleAlertIcon, MoonIcon, RefreshCwIcon, SunIcon, WifiIcon } from '@lucide/vue'
+import { CircleAlertIcon, MoonIcon, RefreshCwIcon, SunIcon } from '@lucide/vue'
 import { onKeyStroke, useColorMode, useMediaQuery } from '@vueuse/core'
 import AboutPanel from '@/components/AboutPanel.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
@@ -88,7 +88,6 @@ function openAbout() {
     <AppSidebar
       :providers="snapshot.providers"
       :active-provider="activeProvider"
-      :active-count="activeCount"
       :inert="isSessionDetailModal"
       @select-provider="selectProvider"
       @open-about="openAbout"
@@ -96,13 +95,16 @@ function openAbout() {
 
     <main class="dashboard-main">
       <header data-tauri-drag-region class="dashboard-topbar" :inert="isSessionDetailModal">
-        <div class="dashboard-topbar__title">
-          <h1>{{ t('topbar.title') }}</h1>
+        <p class="dashboard-topbar__status" data-topbar-status>
+          <span class="dashboard-topbar__status-dot" aria-hidden="true" />
+          <strong>{{ t('topbar.activeAgents', { count: activeCount }, activeCount) }}</strong>
           <span class="dashboard-topbar__summary">
-            {{ t('topbar.activeAgents', { count: activeCount }, activeCount) }} ·
-            {{ t('topbar.requiredActions', { count: attentionCount }, attentionCount) }}
+            <span class="dashboard-topbar__actions-required">
+              · {{ t('topbar.requiredActions', { count: attentionCount }, attentionCount) }}
+            </span>
+            <span aria-live="polite">· {{ refreshUpdatedLabel }}</span>
           </span>
-        </div>
+        </p>
         <div class="dashboard-topbar__actions">
           <button
             type="button"
@@ -110,23 +112,19 @@ function openAbout() {
             :class="{ 'is-spinning': refreshing }"
             data-refresh-control
             :aria-label="refreshControlLabel"
+            :title="refreshControlLabel"
             @click="refresh"
           >
             <RefreshCwIcon class="refresh-control__icon" :size="17" aria-hidden="true" />
-            <span class="refresh-control__updated" aria-live="polite">
-              {{ refreshUpdatedLabel }}
-            </span>
-            <span class="refresh-control__separator" aria-hidden="true" />
-            <span class="refresh-control__auto">
-              <WifiIcon :size="12" aria-hidden="true" />
-              <span class="refresh-control__auto-label">
-                {{ t('topbar.autoRefreshCompact', { seconds: pollingIntervalSeconds }) }}
-              </span>
-            </span>
           </button>
-          <button type="button" :aria-label="t('topbar.theme')" @click="toggleTheme">
-            <SunIcon v-if="isDark" :size="17" />
-            <MoonIcon v-else :size="17" />
+          <button
+            type="button"
+            :aria-label="t('topbar.theme')"
+            :title="t('topbar.theme')"
+            @click="toggleTheme"
+          >
+            <SunIcon v-if="isDark" :size="17" aria-hidden="true" />
+            <MoonIcon v-else :size="17" aria-hidden="true" />
           </button>
           <LocaleSelector />
         </div>

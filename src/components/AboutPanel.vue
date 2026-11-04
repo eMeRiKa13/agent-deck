@@ -111,6 +111,10 @@ async function handleExternalLink(linkId: ExternalLinkId) {
             <div>
               <h2 id="about-title">{{ t('app.name') }}</h2>
               <span>{{ t('about.version', { version: APP_VERSION }) }}</span>
+              <span class="about-panel__local" data-about-local-only>
+                <ShieldCheckIcon :size="13" aria-hidden="true" />
+                {{ t('navigation.localOnly') }}
+              </span>
             </div>
           </div>
           <button

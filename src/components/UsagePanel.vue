@@ -7,7 +7,7 @@ import ProviderMark from '@/components/ProviderMark.vue'
 import QuotaWindowMeter from '@/components/QuotaWindowMeter.vue'
 import type { ProviderDefinition, ProviderQuota } from '@/domain/dashboard'
 import type { SupportedLocale } from '@/i18n'
-import { formatOfferExpiry, formatOfferExpiryTime, formatResetTime, formatUsageCost, translateUiText } from '@/i18n/format'
+import { formatOfferExpiry, formatOfferExpiryTime, formatResetTime, formatUsageCost, localeTag, translateUiText } from '@/i18n/format'
 
 const props = defineProps<{ quotas: ProviderQuota[]; providers: ProviderDefinition[] }>()
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -38,8 +38,18 @@ const cards = computed(() => props.quotas.map((quota) => {
     name: props.providers.find((provider) => provider.id === quota.provider)?.name ?? quota.provider,
     offerCount: offers.reduce((count, offer) => count + offer.count, 0),
     nextExpiry: expiries.length ? Math.min(...expiries) : undefined,
+    // A lone window (Codex) promotes its percentage into the section header.
+    single: primary.length === 1 ? primary[0] : undefined,
   }
 }))
+
+const percentFormat = computed(() => new Intl.NumberFormat(localeTag(currentLocale.value), {
+  style: 'percent', maximumFractionDigits: 0,
+}))
+
+function formatPercent(usedPercent: number) {
+  return percentFormat.value.format(usedPercent / 100)
+}
 </script>
 
 <template>
@@ -52,15 +62,23 @@ const cards = computed(() => props.quotas.map((quota) => {
       <article v-for="card in cards" :key="card.quota.provider" class="quota-card" :data-provider="card.quota.provider">
         <header class="quota-card__header">
           <div class="quota-card__provider">
-            <ProviderMark :provider="card.quota.provider" size="md" />
-            <div><strong>{{ card.name }}</strong><span>{{ card.quota.plan }}</span></div>
+            <ProviderMark :provider="card.quota.provider" size="sm" class="quota-card__mark" />
+            <strong>{{ card.name }}</strong>
+            <span class="quota-card__plan" :title="card.quota.provider === 'codex' ? t('usage.codexScope') : undefined">
+              {{ card.quota.plan }}<template v-if="card.quota.provider === 'codex'"> · {{ t('usage.shared').toLocaleLowerCase(currentLocale) }}<InfoIcon
+                :size="12" class="quota-card__plan-info" aria-hidden="true" /></template>
+            </span>
           </div>
-          <span v-if="card.quota.provider === 'codex'" class="quota-card__context" :title="t('usage.codexScope')">
-            <InfoIcon :size="14" aria-hidden="true" />{{ t('usage.shared') }}
-          </span>
+          <strong v-if="card.single" class="quota-card__percent">
+            {{ formatPercent(card.single.usedPercent) }}<small>{{ t('usage.used') }}</small>
+          </strong>
         </header>
-        <div v-if="card.primary.length" class="quota-card__windows" :class="{ 'quota-card__windows--single': card.primary.length === 1 }">
-          <QuotaWindowMeter v-for="window in card.primary" :key="window.id" :window="window" :provider="card.name" :now-ms="now.getTime()" />
+        <div v-if="card.primary.length" class="quota-card__windows" :class="{
+          'quota-card__windows--single': card.primary.length === 1,
+          'quota-card__windows--split': card.quota.provider === 'cursor' && card.primary.length > 1,
+        }">
+          <QuotaWindowMeter v-for="window in card.primary" :key="window.id" :window="window" :provider="card.name"
+            :now-ms="now.getTime()" :inline-reset="card.primary.length === 1" />
         </div>
         <div v-if="card.offerCount" class="quota-reset-offer" :class="{ 'quota-reset-offer--soon': card.nextExpiry && card.nextExpiry - now.getTime() < 86_400_000 }">
           <GiftIcon :size="15" aria-hidden="true" />

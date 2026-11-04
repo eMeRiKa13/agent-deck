@@ -28,7 +28,10 @@ describe('usage priorities and countdowns', () => {
     const wrapper = await mountUsage()
     const codex = wrapper.get('[data-provider="codex"]')
     expect(codex.get('.quota-card__windows').text()).toContain('Hebdomadaire')
-    expect(codex.get('.quota-card__windows').text()).toContain('utilisés')
+    expect(codex.get('.quota-card__windows').text()).toContain('réinitialisation')
+    expect(codex.get('.quota-card__header .quota-card__percent').text()).toContain('utilisés')
+    expect(codex.get('.quota-card__plan').text()).toContain('partagé')
+    expect(codex.get('.quota-card__plan').attributes('title')).toContain('Enveloppe partagée')
     expect(codex.get('.quota-details').attributes('open')).toBeUndefined()
     expect(codex.get('.quota-details__cost').text()).toContain('crédits')
     const claude = wrapper.get('[data-provider="claude"]')
@@ -38,6 +41,9 @@ describe('usage priorities and countdowns', () => {
     const cursor = wrapper.get('[data-provider="cursor"]')
     expect(cursor.get('.quota-card__windows').text()).toContain('Modèles Cursor')
     expect(cursor.get('.quota-card__windows').text()).toContain('Autres modèles')
+    expect(cursor.get('.quota-card__windows').classes()).toContain('quota-card__windows--split')
+    expect(claude.get('.quota-card__windows').classes()).not.toContain('quota-card__windows--split')
+    expect(claude.find('.quota-card__percent').exists()).toBe(false)
     expect(wrapper.findAll('button')).toHaveLength(0)
   })
 
@@ -56,7 +62,8 @@ describe('usage priorities and countdowns', () => {
 
   it('renders English usage and never invents offers when none are reported', async () => {
     const wrapper = await mountUsage('en')
-    expect(wrapper.get('.quota-card__windows').text()).toContain('used')
+    expect(wrapper.get('[data-provider="claude"] .quota-card__windows').text()).toContain('used')
+    expect(wrapper.get('[data-provider="codex"] .quota-card__percent').text()).toContain('used')
     expect(wrapper.get('.quota-reset-offer').text()).toContain('free reset')
     await wrapper.setProps({ quotas: wrapper.props('quotas').map((quota) => ({ ...quota, resetOffers: undefined })) })
     expect(wrapper.find('.quota-reset-offer').exists()).toBe(false)

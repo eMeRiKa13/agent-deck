@@ -7,7 +7,7 @@ import ProviderMark from '@/components/ProviderMark.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import type { AgentSession, SessionStatus } from '@/domain/dashboard'
 import type { SupportedLocale } from '@/i18n'
-import { formatDuration, formatRelativeTime, translateUiText } from '@/i18n/format'
+import { formatRelativeTime, translateUiText } from '@/i18n/format'
 
 const { t, locale } = useI18n({ useScope: 'global' })
 const currentLocale = computed(() => locale.value as SupportedLocale)
@@ -91,9 +91,7 @@ const emit = defineEmits<{
 <template>
   <section class="session-column" :aria-label="t('sessions.aria')">
     <div class="panel-heading">
-      <div>
-        <h2>{{ t('sessions.recent') }}</h2>
-      </div>
+      <h2>{{ t('sessions.recent') }}</h2>
       <span class="panel-heading__count">{{ sessions.length }}</span>
     </div>
 
@@ -167,17 +165,18 @@ const emit = defineEmits<{
         data-session-row
         @click="emit('select', session.id)"
       >
-        <ProviderMark :provider="session.provider" size="md" />
+        <ProviderMark :provider="session.provider" size="sm" />
         <span class="session-row__body">
           <span class="session-row__topline">
             <strong>{{ translateUiText(session.title, t) }}</strong>
-            <span>{{ formatRelativeTime(session.updatedAtMs, currentLocale, t) }}</span>
+            <span class="session-row__time">{{ formatRelativeTime(session.updatedAtMs, currentLocale, t) }}</span>
           </span>
-          <span class="session-row__summary">{{ translateUiText(session.summary, t) }}</span>
           <span class="session-row__meta">
             <StatusPill :status="session.status" />
-            <span>{{ translateUiText(session.project, t) }}</span>
-            <span>{{ formatDuration(session.startedAtMs, session.updatedAtMs, t) }}</span>
+            <span class="session-row__context">
+              <span class="session-row__project">{{ translateUiText(session.project, t) }}</span>
+              · {{ translateUiText(session.summary, t) }}
+            </span>
           </span>
         </span>
       </button>

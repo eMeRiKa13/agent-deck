@@ -1,12 +1,5 @@
 <script setup lang="ts">
-import {
-  ActivityIcon,
-  BarChart3Icon,
-  InfoIcon,
-  LayoutDashboardIcon,
-  ShieldCheckIcon,
-} from '@lucide/vue'
-import { computed } from 'vue'
+import { InfoIcon, LayoutGridIcon } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import AgentDeckMark from '@/components/AgentDeckMark.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
@@ -16,7 +9,6 @@ import { translateUiText } from '@/i18n/format'
 defineProps<{
   providers: ProviderDefinition[]
   activeProvider: ProviderId | 'all'
-  activeCount: number
 }>()
 
 const emit = defineEmits<{
@@ -26,110 +18,79 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' })
 
-const navigation = computed(() => [
-  { id: 'overview', label: t('navigation.overview'), icon: LayoutDashboardIcon, active: true },
-  { id: 'activity', label: t('navigation.activity'), icon: ActivityIcon, active: false },
-  { id: 'usage', label: t('navigation.usage'), icon: BarChart3Icon, active: false },
-])
-
-const providerStack: ProviderId[] = ['codex', 'claude', 'cursor']
+function providerLabel(provider: ProviderDefinition) {
+  if (provider.error) {
+    return t('navigation.providerError', {
+      provider: provider.name,
+      error: translateUiText(provider.error, t),
+    })
+  }
+  return provider.connected
+    ? t('navigation.connected', { provider: provider.name })
+    : t('navigation.disconnected', { provider: provider.name })
+}
 </script>
 
 <template>
   <aside class="app-sidebar">
     <div data-tauri-drag-region class="app-sidebar__drag" />
 
-    <div class="app-sidebar__brand">
-      <span class="app-sidebar__brand-mark" aria-hidden="true">
-        <AgentDeckMark />
-      </span>
-      <span>{{ t('app.name') }}</span>
+    <div class="app-sidebar__brand" :title="t('app.name')">
+      <AgentDeckMark />
+      <span class="sr-only">{{ t('app.name') }}</span>
     </div>
 
-    <nav class="app-sidebar__nav" :aria-label="t('navigation.aria')">
-      <button
-        v-for="item in navigation"
-        :key="item.id"
-        type="button"
-        class="sidebar-nav-item"
-        :class="{ 'sidebar-nav-item--active': item.active }"
-        :disabled="!item.active"
-        :aria-current="item.active ? 'page' : undefined"
-        :data-nav-item="item.id"
-        :title="item.active ? undefined : t('navigation.unavailable', { label: item.label })"
-      >
-        <component :is="item.icon" :size="17" />
-        <span>{{ item.label }}</span>
-        <span v-if="item.active && activeCount" class="sidebar-nav-item__count">{{ activeCount }}</span>
-      </button>
-    </nav>
-
-    <div class="app-sidebar__section">
-      <div class="app-sidebar__section-label">{{ t('navigation.providers') }}</div>
+    <nav class="app-sidebar__rail" :aria-label="t('navigation.aria')">
       <button
         type="button"
-        class="provider-nav-item"
-        :class="{ 'provider-nav-item--active': activeProvider === 'all' }"
+        class="rail-button"
+        :class="{ 'rail-button--active': activeProvider === 'all' }"
+        data-provider-filter="all"
+        :aria-pressed="activeProvider === 'all'"
+        :aria-label="t('navigation.allAgents')"
+        :title="t('navigation.allAgents')"
         @click="emit('selectProvider', 'all')"
       >
-        <span class="provider-stack" aria-hidden="true">
-          <ProviderMark
-            v-for="provider in providerStack"
-            :key="provider"
-            :provider
-            size="xs"
-            class="provider-stack__logo"
-          />
+        <span class="rail-button__disc rail-button__disc--all" aria-hidden="true">
+          <LayoutGridIcon :size="16" />
         </span>
-        <span>{{ t('navigation.allAgents') }}</span>
       </button>
 
       <button
         v-for="provider in providers"
         :key="provider.id"
         type="button"
-        class="provider-nav-item"
-        :class="{ 'provider-nav-item--active': activeProvider === provider.id }"
-        :title="provider.error ? translateUiText(provider.error, t) : t('navigation.connected', { provider: provider.name })"
+        class="rail-button"
+        :class="{ 'rail-button--active': activeProvider === provider.id }"
+        :data-provider-filter="provider.id"
+        :aria-pressed="activeProvider === provider.id"
+        :aria-label="providerLabel(provider)"
+        :title="providerLabel(provider)"
         @click="emit('selectProvider', provider.id)"
       >
-        <ProviderMark :provider="provider.id" size="sm" />
-        <span>{{ provider.name }}</span>
+        <span class="rail-button__disc" aria-hidden="true">
+          <ProviderMark :provider="provider.id" class="rail-button__mark" />
+        </span>
         <span
-          class="provider-nav-item__status"
+          class="rail-button__status"
           :class="{
-            'provider-nav-item__status--online': provider.connected && !provider.error,
-            'provider-nav-item__status--warning': provider.connected && provider.error,
+            'rail-button__status--online': provider.connected && !provider.error,
+            'rail-button__status--warning': Boolean(provider.error),
           }"
+          aria-hidden="true"
         />
       </button>
-    </div>
+    </nav>
 
-    <div class="app-sidebar__footer">
-      <button
-        type="button"
-        class="about-nav-item"
-        data-about-trigger
-        :aria-label="t('navigation.about')"
-        :title="t('navigation.about')"
-        @click="emit('openAbout')"
-      >
-        <span class="about-nav-item__icon" aria-hidden="true">
-          <InfoIcon :size="17" />
-        </span>
-        <span>{{ t('navigation.about') }}</span>
-      </button>
-      <div
-        class="local-indicator"
-        role="status"
-        :aria-label="t('navigation.localOnly')"
-        :title="t('navigation.localOnly')"
-      >
-        <span class="local-indicator__icon" aria-hidden="true">
-          <ShieldCheckIcon :size="15" />
-        </span>
-        <span>{{ t('navigation.localOnly') }}</span>
-      </div>
-    </div>
+    <button
+      type="button"
+      class="rail-button rail-button--about"
+      data-about-trigger
+      :aria-label="t('navigation.aboutLocal')"
+      :title="t('navigation.aboutLocal')"
+      @click="emit('openAbout')"
+    >
+      <InfoIcon :size="18" aria-hidden="true" />
+    </button>
   </aside>
 </template>

@@ -49,15 +49,36 @@ describe('Agent dashboard', () => {
     expect(wrapper.find('.conversation-header h1').text()).toBe('Corriger l’indexation des conversations')
   })
 
+  it('renders sessions as flat two-line rows without the duration', async () => {
+    const wrapper = mountApp()
+    await flushPromises()
+
+    const row = wrapper.get('[data-session-row]')
+    const body = row.get('.session-row__body')
+    expect(body.element.children).toHaveLength(2)
+    expect(body.get('.session-row__topline strong').text()).not.toBe('')
+    expect(body.get('.session-row__topline .session-row__time').text()).not.toBe('')
+    // Line two holds only the status and "project · summary": the duration stays in the detail view.
+    const meta = body.get('.session-row__meta')
+    expect(meta.element.children).toHaveLength(2)
+    expect(meta.find('.status-pill').exists()).toBe(true)
+    expect(meta.get('.session-row__context').text()).toContain('·')
+    expect(row.find('.session-row__summary').exists()).toBe(false)
+  })
+
   it('groups refresh timing and polling status in one accessible control', async () => {
     const wrapper = mountApp()
     await flushPromises()
 
     const refreshControl = wrapper.get('[data-refresh-control]')
-    expect(refreshControl.text()).toContain('Mis à jour')
-    expect(refreshControl.text()).toContain('Auto · 15 s')
+    expect(refreshControl.text()).toBe('')
+    expect(refreshControl.attributes('aria-label')).toContain('mis à jour')
     expect(refreshControl.attributes('aria-label')).toContain('actualisation automatique toutes les 15 secondes')
-    expect(wrapper.get('.dashboard-topbar__summary').text()).toContain('agents actifs')
+    expect(refreshControl.attributes('title')).toBe(refreshControl.attributes('aria-label'))
+    const status = wrapper.get('[data-topbar-status]')
+    expect(status.get('strong').text()).toContain('agents actifs')
+    expect(status.text()).toContain('mis à jour')
+    expect(wrapper.find('.dashboard-topbar h1').exists()).toBe(false)
     expect(wrapper.find('.live-badge').exists()).toBe(false)
     expect(wrapper.find('.last-refresh').exists()).toBe(false)
   })
@@ -153,9 +174,7 @@ describe('Agent dashboard', () => {
     expect(getSnapshot.mock.calls[1]?.[0]).toEqual({ includeQuotas: false })
     expect(wrapper.findAll('.quota-card')).toHaveLength(3)
     expect(wrapper.text()).not.toContain('Construire le tableau de bord agents')
-    const codexProvider = wrapper
-      .findAll('.provider-nav-item')
-      .find((provider) => provider.text().includes('Codex'))
+    const codexProvider = wrapper.find('[data-provider-filter="codex"]')
     expect(codexProvider?.attributes('title')).toContain('Certaines données Codex sont indisponibles')
   })
 
@@ -182,9 +201,7 @@ describe('Agent dashboard', () => {
     await vi.advanceTimersByTimeAsync(15_000)
     await flushPromises()
 
-    const codexProvider = wrapper
-      .findAll('.provider-nav-item')
-      .find((provider) => provider.text().includes('Codex'))
+    const codexProvider = wrapper.find('[data-provider-filter="codex"]')
     expect(codexProvider?.attributes('title')).toContain('Certaines données Codex sont indisponibles')
   })
 
@@ -317,17 +334,29 @@ describe('Agent dashboard', () => {
     expect(wrapper.findAll('.activity-group').length).toBeGreaterThan(0)
   })
 
-  it('disables unfinished navigation and enables session filtering', async () => {
+  it('renders an icon-only provider rail and enables session filtering', async () => {
     const wrapper = mountApp()
     await flushPromises()
 
-    expect(wrapper.get('[data-nav-item="activity"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-nav-item="usage"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-nav-item]').exists()).toBe(false)
+    expect(wrapper.find('.local-indicator').exists()).toBe(false)
+    expect(wrapper.get('.app-sidebar').text()).toBe('Agent Deck')
+    const allAgents = wrapper.get('[data-provider-filter="all"]')
+    expect(allAgents.attributes('aria-label')).toBe('Tous les agents')
+    expect(allAgents.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-provider-filter="codex"]').attributes('aria-label')).toMatch(/^Codex — /)
+    expect(wrapper.get('[data-about-trigger]').attributes('aria-label'))
+      .toBe('À propos — données locales uniquement')
+
+    await wrapper.get('[data-provider-filter="claude"]').trigger('click')
+    expect(wrapper.get('[data-provider-filter="claude"]').classes()).toContain('rail-button--active')
+    expect(wrapper.get('[data-provider-filter="all"]').attributes('aria-pressed')).toBe('false')
+    await allAgents.trigger('click')
+
     expect(wrapper.get('[data-session-filter]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('[data-session-filter]').attributes('aria-expanded')).toBe('false')
     expect(wrapper.get('[data-session-filter]').attributes('aria-haspopup')).toBe('menu')
     expect(wrapper.text()).toContain('Sessions récentes')
-    expect(wrapper.text()).toContain('Auto · 15 s')
   })
 
   it('filters sessions by one or several statuses and resets with all statuses', async () => {
@@ -371,9 +400,7 @@ describe('Agent dashboard', () => {
 
     expect(wrapper.findAll('[data-session-row]')).toHaveLength(1)
 
-    const cursorProvider = wrapper
-      .findAll('.provider-nav-item')
-      .find((provider) => provider.text().includes('Cursor'))
+    const cursorProvider = wrapper.find('[data-provider-filter="cursor"]')
     await cursorProvider?.trigger('click')
 
     expect(wrapper.findAll('[data-session-row]')).toHaveLength(0)
@@ -417,6 +444,7 @@ describe('Agent dashboard', () => {
     expect(panel?.textContent).toContain('Antoine Frankart')
     expect(panel?.textContent).toContain('Freelance Product Engineer')
     expect(panel?.textContent).toContain('Version 0.1.0')
+    expect(panel?.querySelector('[data-about-local-only]')?.textContent).toContain('Données locales uniquement')
     expect(panel?.querySelectorAll('[data-external-link]')).toHaveLength(3)
     expect(panel?.querySelector('[data-external-link="enchanter"] img.about-panel__link-icon'))
       .not.toBeNull()
@@ -487,11 +515,13 @@ describe('Agent dashboard', () => {
     expect(selector.element.tagName).toBe('SELECT')
     await selector.setValue('en')
 
-    expect(wrapper.text()).toContain('Control center')
+    expect(wrapper.get('[data-topbar-status]').text()).toContain('active agent')
     expect(wrapper.text()).toContain('Recent sessions')
     expect(wrapper.text()).toContain('Build the agent dashboard')
-    expect(wrapper.text()).not.toContain('Centre de contrôle')
-    expect(wrapper.get('[data-refresh-control]').text()).toContain('Auto · 15s')
+    expect(wrapper.text()).not.toContain('agents actifs')
+    expect(wrapper.get('[data-refresh-control]').attributes('aria-label'))
+      .toContain('auto-refresh every 15 seconds')
+    expect(wrapper.get('[data-about-trigger]').attributes('aria-label')).toBe('About — local data only')
     expect(document.documentElement.lang).toBe('en')
     expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('en')
     expect(selector.attributes('aria-label')).toBe('Change language')
