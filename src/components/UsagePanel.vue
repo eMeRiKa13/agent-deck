@@ -63,11 +63,13 @@ function formatPercent(usedPercent: number) {
         <header class="quota-card__header">
           <div class="quota-card__provider">
             <ProviderMark :provider="card.quota.provider" size="sm" class="quota-card__mark" />
-            <strong>{{ card.name }}</strong>
-            <span class="quota-card__plan" :title="card.quota.provider === 'codex' ? t('usage.codexScope') : undefined">
-              {{ card.quota.plan }}<template v-if="card.quota.provider === 'codex'"> · {{ t('usage.shared').toLocaleLowerCase(currentLocale) }}<InfoIcon
-                :size="12" class="quota-card__plan-info" aria-hidden="true" /></template>
-            </span>
+            <div class="quota-card__identity">
+              <strong>{{ card.name }}</strong>
+              <span class="quota-card__plan" :title="card.quota.provider === 'codex' ? t('usage.codexScope') : undefined">
+                {{ card.quota.plan }}<template v-if="card.quota.provider === 'codex'"> · {{ t('usage.shared').toLocaleLowerCase(currentLocale) }}<InfoIcon
+                  :size="12" class="quota-card__plan-info" aria-hidden="true" /></template>
+              </span>
+            </div>
           </div>
           <strong v-if="card.single" class="quota-card__percent">
             {{ formatPercent(card.single.usedPercent) }}<small>{{ t('usage.used') }}</small>

@@ -23,10 +23,10 @@ const logos: Record<ProviderId, string> = {
 }
 
 const sizes = {
-  xs: 'size-5 rounded-md',
-  sm: 'size-8 rounded-[10px]',
-  md: 'size-10 rounded-[12px]',
-  lg: 'size-12 rounded-[14px]',
+  xs: 'size-5 rounded-full',
+  sm: 'size-8 rounded-full',
+  md: 'size-10 rounded-full',
+  lg: 'size-12 rounded-full',
 }
 
 const classes = computed(() => [`provider-mark--${provider}`, sizes[size]])

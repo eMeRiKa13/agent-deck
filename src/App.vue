@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { CircleAlertIcon, MoonIcon, RefreshCwIcon, SunIcon } from '@lucide/vue'
 import { onKeyStroke, useColorMode, useMediaQuery } from '@vueuse/core'
 import AboutPanel from '@/components/AboutPanel.vue'
+import AgentDeckMark from '@/components/AgentDeckMark.vue'
 import AppSidebar from '@/components/AppSidebar.vue'
 import LocaleSelector from '@/components/LocaleSelector.vue'
 import SessionDetail from '@/components/SessionDetail.vue'
@@ -85,17 +86,13 @@ function openAbout() {
 
 <template>
   <div v-if="snapshot" class="dashboard-shell" :inert="isAboutOpen">
-    <AppSidebar
-      :providers="snapshot.providers"
-      :active-provider="activeProvider"
-      :inert="isSessionDetailModal"
-      @select-provider="selectProvider"
-      @open-about="openAbout"
-    />
-
-    <main class="dashboard-main">
-      <header data-tauri-drag-region class="dashboard-topbar" :inert="isSessionDetailModal">
-        <p class="dashboard-topbar__status" data-topbar-status>
+    <header data-tauri-drag-region class="dashboard-topbar" :inert="isSessionDetailModal">
+      <div class="dashboard-topbar__brand" :title="t('app.name')">
+        <AgentDeckMark />
+        <span class="sr-only">{{ t('app.name') }}</span>
+      </div>
+      <span class="dashboard-topbar__divider" aria-hidden="true" />
+      <p class="dashboard-topbar__status" data-topbar-status>
           <span class="dashboard-topbar__status-dot" aria-hidden="true" />
           <strong>{{ t('topbar.activeAgents', { count: activeCount }, activeCount) }}</strong>
           <span class="dashboard-topbar__summary">
@@ -105,37 +102,47 @@ function openAbout() {
             <span aria-live="polite">· {{ refreshUpdatedLabel }}</span>
           </span>
         </p>
-        <div class="dashboard-topbar__actions">
-          <button
-            type="button"
-            class="refresh-control"
-            :class="{ 'is-spinning': refreshing }"
-            data-refresh-control
-            :aria-label="refreshControlLabel"
-            :title="refreshControlLabel"
-            @click="refresh"
-          >
-            <RefreshCwIcon class="refresh-control__icon" :size="17" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            :aria-label="t('topbar.theme')"
-            :title="t('topbar.theme')"
-            @click="toggleTheme"
-          >
-            <SunIcon v-if="isDark" :size="17" aria-hidden="true" />
-            <MoonIcon v-else :size="17" aria-hidden="true" />
-          </button>
-          <LocaleSelector />
-        </div>
-      </header>
-
-      <div v-if="error" class="refresh-error" role="status" aria-live="polite">
-        <CircleAlertIcon :size="17" aria-hidden="true" />
-        <span>{{ t('app.refreshError', { error }) }}</span>
+      <div class="dashboard-topbar__actions">
+        <button
+          type="button"
+          class="refresh-control"
+          :class="{ 'is-spinning': refreshing }"
+          data-refresh-control
+          :aria-label="refreshControlLabel"
+          :title="refreshControlLabel"
+          @click="refresh"
+        >
+          <RefreshCwIcon class="refresh-control__icon" :size="17" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          :aria-label="t('topbar.theme')"
+          :title="t('topbar.theme')"
+          @click="toggleTheme"
+        >
+          <SunIcon v-if="isDark" :size="17" aria-hidden="true" />
+          <MoonIcon v-else :size="17" aria-hidden="true" />
+        </button>
+        <LocaleSelector />
       </div>
+    </header>
 
-      <div class="dashboard-workspace">
+    <div class="dashboard-body">
+      <AppSidebar
+        :providers="snapshot.providers"
+        :active-provider="activeProvider"
+        :inert="isSessionDetailModal"
+        @select-provider="selectProvider"
+        @open-about="openAbout"
+      />
+
+      <main class="dashboard-main">
+        <div v-if="error" class="refresh-error" role="status" aria-live="polite">
+          <CircleAlertIcon :size="17" aria-hidden="true" />
+          <span>{{ t('app.refreshError', { error }) }}</span>
+        </div>
+
+        <div class="dashboard-workspace">
         <SessionList
           v-model:search="search"
           v-model:status-filter="statusFilter"
@@ -154,8 +161,9 @@ function openAbout() {
           :providers="snapshot.providers"
           :inert="isSessionDetailModal"
         />
-      </div>
-    </main>
+        </div>
+      </main>
+    </div>
   </div>
 
   <div v-else-if="error" class="dashboard-loading">

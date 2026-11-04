@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { InfoIcon, LayoutGridIcon } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
-import AgentDeckMark from '@/components/AgentDeckMark.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
 import type { ProviderDefinition, ProviderId } from '@/domain/dashboard'
 import { translateUiText } from '@/i18n/format'
@@ -33,13 +32,6 @@ function providerLabel(provider: ProviderDefinition) {
 
 <template>
   <aside class="app-sidebar">
-    <div data-tauri-drag-region class="app-sidebar__drag" />
-
-    <div class="app-sidebar__brand" :title="t('app.name')">
-      <AgentDeckMark />
-      <span class="sr-only">{{ t('app.name') }}</span>
-    </div>
-
     <nav class="app-sidebar__rail" :aria-label="t('navigation.aria')">
       <button
         type="button"
