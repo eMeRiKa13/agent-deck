@@ -24,18 +24,27 @@ pub async fn load(include_quotas: bool) -> Result<ProviderSnapshot, String> {
         Ok(Err(error)) => (Err(error), None),
         Err(error) => (Err(format!("Lecture Cursor interrompue : {error}")), None),
     };
-    let quota = if include_quotas {
+    let mut quota = if include_quotas {
         Some(load_quota().await)
     } else {
         None
     };
-    let mut snapshot = partial_snapshot(sessions, quota)?;
-    if let Some(warning) = session_warning {
-        snapshot.warning = Some(match snapshot.warning {
-            Some(existing) => format!("{existing} · {warning}"),
-            None => warning,
-        });
+    let mut warnings = Vec::from_iter(session_warning);
+    // Keep an active local plan visible if live usage cannot be read.
+    if let Some(Err(error)) = &quota {
+        let local = tokio::task::spawn_blocking(|| {
+            let connection = open_db(&db_path().ok()?).ok()?;
+            active_plan(&connection)
+        })
+        .await;
+        if let Ok(Some(plan)) = local {
+            warnings.push(error.clone());
+            quota = Some(Ok(plan));
+        }
     }
+    let mut snapshot = partial_snapshot(sessions, quota)?;
+    warnings.extend(snapshot.warning);
+    snapshot.warning = (!warnings.is_empty()).then(|| warnings.join(" · "));
     Ok(snapshot)
 }
 
@@ -433,7 +442,7 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
                 groups[group_index].items.push(cursor_item(
                     format!("cursor-assistant-{bubble_id}"),
                     ActivityKind::Assistant,
-                    UiText::from("Cursor"),
+                    UiText::from("Grok Build"),
                     UiText::from(truncate(body, 360)),
                     timestamp,
                 ));
@@ -446,7 +455,7 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
             let name = tool["name"]
                 .as_str()
                 .or_else(|| tool["tool"].as_str())
-                .unwrap_or("Outil Cursor");
+                .unwrap_or("Outil Grok Build");
             let status = cursor_tool_status(tool["status"].as_str());
             if let Some(&(existing_group, item_index)) = tool_positions.get(&call_id) {
                 groups[existing_group].items[item_index].status = status;
@@ -512,9 +521,10 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
 
 // Fetch usage and account metadata concurrently from Cursor's private authenticated endpoints.
 async fn load_quota() -> Result<ProviderQuota, String> {
-    let token = tokio::task::spawn_blocking(load_access_token)
+    let stored = tokio::task::spawn_blocking(load_access_token)
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|_| "Lecture de la session Grok Build interrompue")??;
+    let token = access_token(stored).await?;
     let payload = jwt_payload(&token)?;
     let subject = payload["sub"]
         .as_str()
@@ -524,8 +534,19 @@ async fn load_quota() -> Result<ProviderQuota, String> {
         .next_back()
         .filter(|value| !value.is_empty())
         .ok_or("Identité Cursor invalide")?;
-    let cookie = format!("WorkosCursorSessionToken={user_id}%3A%3A{token}");
+    if !user_id
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err("Identité Grok Build invalide".to_string());
+    }
+    let mut cookie = reqwest::header::HeaderValue::from_str(&format!(
+        "WorkosCursorSessionToken={user_id}%3A%3A{token}"
+    ))
+    .map_err(|_| "Session Grok Build invalide")?;
+    cookie.set_sensitive(true);
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|error| error.to_string())?;
@@ -533,12 +554,12 @@ async fn load_quota() -> Result<ProviderQuota, String> {
     let summary_request = client
         .get("https://cursor.com/api/usage-summary")
         .header("accept", "application/json")
-        .header("cookie", &cookie)
+        .header("cookie", cookie.clone())
         .send();
     let account_request = client
         .get("https://cursor.com/api/auth/me")
         .header("accept", "application/json")
-        .header("cookie", &cookie)
+        .header("cookie", cookie)
         .send();
     let (summary_response, account_response) = tokio::join!(summary_request, account_request);
     let summary_response =
@@ -560,6 +581,33 @@ async fn load_quota() -> Result<ProviderQuota, String> {
         _ => Value::Null,
     };
     parse_quota(&summary, &account)
+}
+
+// Empty windows mean a local plan only, never a measured zero-percent quota.
+fn active_plan(connection: &Connection) -> Option<ProviderQuota> {
+    let membership: String = connection
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType'
+         AND EXISTS (SELECT 1 FROM ItemTable WHERE key = 'cursorAuth/stripeSubscriptionStatus'
+                     AND value = 'active')",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let plan = match membership.as_str() {
+        "pro" | "pro_plus" | "business" | "enterprise" | "teams" | "ultra" => {
+            format_membership(&membership)
+        }
+        _ => return None,
+    };
+    Some(ProviderQuota {
+        provider: ProviderId::Cursor,
+        plan,
+        account: UiText::message("generated.cursorAccount"),
+        windows: Vec::new(),
+        cost: None,
+        reset_offers: Vec::new(),
+    })
 }
 
 // Read Cursor's session token from its local state database without sending it to Vue.
@@ -586,6 +634,44 @@ fn load_access_token() -> Result<String, String> {
     }
 }
 
+// The IDE kept its original storage keys after the Grok Build rename.
+async fn access_token(stored: String) -> Result<String, String> {
+    let token = if let Some(encoded) = stored.strip_prefix("cursor-safe-storage:v1:") {
+        #[cfg(target_os = "macos")]
+        {
+            use super::safe_storage::{self, DesktopApp};
+            let mut data = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| "Session Grok Build mal encodée")?;
+            if !data.starts_with(b"v10") || data.len() < 19 || !(data.len() - 3).is_multiple_of(16)
+            {
+                return Err("Format Grok Build inconnu".into());
+            }
+            let key = safe_storage::key(DesktopApp::Cursor).await?;
+            String::from_utf8(safe_storage::decrypt(&mut data, &key)?.to_vec())
+                .map_err(|_| "Session Grok Build illisible")?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = encoded;
+            return Err("Session Grok Build chiffrée non prise en charge".into());
+        }
+    } else {
+        stored
+    };
+    if token.split('.').count() != 3
+        || !token.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+    {
+        return Err("Format de session Grok Build invalide".into());
+    }
+    Ok(token)
+}
+
 // Decode only the JWT payload needed to derive Cursor's authenticated user identifier.
 fn jwt_payload(token: &str) -> Result<Value, String> {
     let encoded = token.split('.').nth(1).ok_or("Jeton Cursor invalide")?;
@@ -604,8 +690,8 @@ fn parse_quota(summary: &Value, account: &Value) -> Result<ProviderQuota, String
     let overall = &summary["individualUsage"]["overall"];
     let pooled = &summary["teamUsage"]["pooled"];
     let ratio = |value: &Value| {
-        let used = value["used"].as_f64().unwrap_or_default();
-        let limit = value["limit"].as_f64().unwrap_or_default();
+        let used = value["used"].as_f64()?;
+        let limit = value["limit"].as_f64()?;
         (limit > 0.0).then_some((used / limit) * 100.0)
     };
     if !plan.is_object() && !overall.is_object() && !pooled.is_object() {
@@ -613,20 +699,10 @@ fn parse_quota(summary: &Value, account: &Value) -> Result<ProviderQuota, String
     }
     let plan_percent = plan["totalPercentUsed"]
         .as_f64()
-        .or_else(|| {
-            let auto = plan["autoPercentUsed"].as_f64();
-            let api = plan["apiPercentUsed"].as_f64();
-            match (auto, api) {
-                (Some(left), Some(right)) => Some((left + right) / 2.0),
-                (Some(value), None) | (None, Some(value)) => Some(value),
-                _ => None,
-            }
-        })
         .or_else(|| ratio(plan))
         .or_else(|| ratio(overall))
         .or_else(|| ratio(pooled))
-        .filter(|value| value.is_finite())
-        .ok_or("Réponse de quota Cursor sans pourcentage exploitable")?;
+        .filter(|value| value.is_finite());
 
     let reset_at_ms = match summary.get("billingCycleEnd") {
         Some(Value::String(value)) => reset_at_ms_from_iso(Some(value))
@@ -636,30 +712,40 @@ fn parse_quota(summary: &Value, account: &Value) -> Result<ProviderQuota, String
         Some(_) => return Err("Date de cycle Cursor invalide".to_string()),
     };
 
-    let mut windows = vec![QuotaWindow {
-        id: "cursor-plan".to_string(),
-        label: UiText::message("quota.included"),
-        used_percent: clamp_percent(plan_percent),
-        reset_at_ms,
-        reset_text: Some(UiText::message("quota.resetUnknown")),
-    }];
-    if plan["autoPercentUsed"].is_number() {
-        windows.push(QuotaWindow {
-            id: "cursor-auto".to_string(),
-            label: UiText::message("quota.autoModel"),
-            used_percent: clamp_percent(plan["autoPercentUsed"].as_f64().unwrap_or_default()),
-            reset_at_ms,
-            reset_text: Some(UiText::message("quota.billingCycle")),
-        });
+    // Independent model allowances cannot be averaged to infer the total.
+    let mut windows = Vec::new();
+    for (id, label, percent, reset) in [
+        (
+            "cursor-plan",
+            "quota.included",
+            plan_percent,
+            "quota.resetUnknown",
+        ),
+        (
+            "cursor-auto",
+            "quota.autoModel",
+            plan["autoPercentUsed"].as_f64(),
+            "quota.billingCycle",
+        ),
+        (
+            "cursor-api",
+            "quota.apiModels",
+            plan["apiPercentUsed"].as_f64(),
+            "quota.billingCycle",
+        ),
+    ] {
+        if let Some(percent) = percent.filter(|value| *value >= 0.0) {
+            windows.push(QuotaWindow {
+                id: id.into(),
+                label: UiText::message(label),
+                used_percent: clamp_percent(percent),
+                reset_at_ms,
+                reset_text: Some(UiText::message(reset)),
+            });
+        }
     }
-    if plan["apiPercentUsed"].is_number() {
-        windows.push(QuotaWindow {
-            id: "cursor-api".to_string(),
-            label: UiText::message("quota.apiModels"),
-            used_percent: clamp_percent(plan["apiPercentUsed"].as_f64().unwrap_or_default()),
-            reset_at_ms,
-            reset_text: Some(UiText::message("quota.billingCycle")),
-        });
+    if windows.is_empty() {
+        return Err("Réponse de quota Grok Build sans pourcentage exploitable".into());
     }
     let used_cents = plan["used"]
         .as_f64()
@@ -677,7 +763,7 @@ fn parse_quota(summary: &Value, account: &Value) -> Result<ProviderQuota, String
         plan: summary["membershipType"]
             .as_str()
             .map(format_membership)
-            .unwrap_or_else(|| "Cursor".to_string()),
+            .unwrap_or_else(|| "Grok Build".to_string()),
         account: account["email"]
             .as_str()
             .map(UiText::from)
@@ -693,13 +779,65 @@ fn format_membership(value: &str) -> String {
     chars
         .next()
         .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-        .unwrap_or_else(|| "Cursor".to_string())
+        .unwrap_or_else(|| "Grok Build".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn supports_legacy_tokens_and_rejects_malformed_sessions_before_keychain_access() {
+        assert!(access_token("header.e30.signature".into()).await.is_ok());
+        for invalid in [
+            "cursor-safe-storage:v2:test",
+            "cursor-safe-storage:v1:!!!",
+            "cursor-safe-storage:v1:djEx",
+            "cursor-safe-storage:v1:djEw",
+            "a..b",
+            "a.b.c;other",
+        ] {
+            assert!(access_token(invalid.into()).await.is_err());
+        }
+    }
+
+    #[test]
+    fn only_reports_active_local_plans_without_inventing_usage() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(active_plan(&db).is_none());
+        db.execute_batch(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO ItemTable VALUES ('cursorAuth/stripeMembershipType', 'pro'),
+                ('cursorAuth/stripeSubscriptionStatus', 'canceled');",
+        )
+        .unwrap();
+        assert!(active_plan(&db).is_none());
+        db.execute("UPDATE ItemTable SET value = 'active' WHERE key = 'cursorAuth/stripeSubscriptionStatus'", []).unwrap();
+        let local = active_plan(&db).unwrap();
+        assert_eq!(local.plan, "Pro");
+        assert!(local.windows.is_empty());
+        assert!(local.cost.is_none());
+        db.execute(
+            "UPDATE ItemTable SET value = 'unknown' WHERE key = 'cursorAuth/stripeMembershipType'",
+            [],
+        )
+        .unwrap();
+        assert!(active_plan(&db).is_none());
+    }
+
+    #[test]
+    fn keeps_reported_zeroes_and_never_averages_different_allowances() {
+        let mut summary = json!({"individualUsage": {"plan": {"limit": 2000}}});
+        assert!(parse_quota(&summary, &Value::Null).is_err());
+        summary["individualUsage"]["plan"]["autoPercentUsed"] = json!(0);
+        summary["individualUsage"]["plan"]["apiPercentUsed"] = json!(60);
+        let quota = parse_quota(&summary, &Value::Null).unwrap();
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].id, "cursor-auto");
+        assert_eq!(quota.windows[0].used_percent, 0);
+        assert_eq!(quota.windows[1].used_percent, 60);
+    }
 
     #[test]
     fn parses_usage_summary() {
@@ -825,6 +963,13 @@ mod tests {
         assert_eq!(sessions[1].id, "cursor:broken");
         assert!(sessions[1].activity_groups.is_empty());
         assert!(warning.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requiert la session Grok Build, le Trousseau et une lecture authentifiée"]
+    async fn reads_live_build_quota() {
+        let quota = load_quota().await.expect("lecture du quota Grok Build");
+        assert!(!quota.windows.is_empty());
     }
 
     #[test]

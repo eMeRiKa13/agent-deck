@@ -1,6 +1,8 @@
 mod claude;
 mod codex;
 mod cursor;
+#[cfg(target_os = "macos")]
+mod safe_storage;
 
 use serde_json::{Map, Value};
 
@@ -37,9 +39,9 @@ const CLAUDE: ProviderIdentity = ProviderIdentity {
 
 const CURSOR: ProviderIdentity = ProviderIdentity {
     id: ProviderId::Cursor,
-    name: "Cursor",
-    short_name: "CU",
-    accent: "#6d5dfc",
+    name: "Grok Build",
+    short_name: "GB",
+    accent: "#111111",
 };
 
 pub async fn dashboard_snapshot(include_quotas: bool) -> DashboardSnapshot {

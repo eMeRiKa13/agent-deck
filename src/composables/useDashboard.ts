@@ -98,14 +98,16 @@ export function useDashboard() {
     try {
       const nextSnapshot = await adapter.getSnapshot({ includeQuotas })
       if (includeQuotas) {
-        const providersWithQuota = new Set(nextSnapshot.quotas.map((quota) => quota.provider))
         nextSnapshot.providers.forEach((provider) => {
           const previous = quotaUpdates.value[provider.id]
-          if (providersWithQuota.has(provider.id)) {
+          const quota = nextSnapshot.quotas.find((item) => item.provider === provider.id)
+          if (quota?.windows.length) {
             quotaUpdates.value[provider.id] = { at: nextSnapshot.refreshedAtMs, stale: false }
             quotaErrors.delete(provider.id)
           } else {
-            if (previous) previous.stale = true
+            // A local plan replaces the previous account's meters, but is not a measurement.
+            if (quota) delete quotaUpdates.value[provider.id]
+            else if (previous) previous.stale = true
             if (provider.error) quotaErrors.set(provider.id, provider.error)
             else quotaErrors.delete(provider.id)
           }

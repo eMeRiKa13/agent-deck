@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Duration};
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use crate::providers::safe_storage::{self, DesktopApp};
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -41,11 +41,11 @@ pub(super) async fn load_quota() -> Result<ProviderQuota, String> {
         .await
         .map_err(|_| "Lecture de la session Claude Desktop interrompue".to_string())??;
     let needs_key = store.cookies.iter().any(|cookie| cookie.value.is_empty());
-    let mut key = [0_u8; 16];
-    if needs_key {
-        let password = safe_storage_password().await?;
-        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(&password, b"saltysalt", 1003, &mut key);
-    }
+    let key = if needs_key {
+        safe_storage::key(DesktopApp::Claude).await?
+    } else {
+        [0; 16]
+    };
     let session = decode_session(&store, &key)?;
     fetch_quota(session).await
 }
@@ -103,39 +103,6 @@ fn read_cookie_store_at(path: &Path) -> Result<CookieStore, String> {
     Ok(CookieStore { version, cookies })
 }
 
-// macOS may ask for access to Claude's Safe Storage item on the first read.
-async fn safe_storage_password() -> Result<Vec<u8>, String> {
-    let mut command = tokio::process::Command::new("/usr/bin/security");
-    command
-        .args([
-            "find-generic-password",
-            "-s",
-            "Claude Safe Storage",
-            "-a",
-            "Claude Key",
-            "-w",
-        ])
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| "Délai dépassé pour le Trousseau Claude Desktop")?
-        .map_err(|_| "Trousseau Claude Desktop inaccessible")?;
-    if !output.status.success() {
-        return Err("Accès au Trousseau Claude Desktop refusé ou indisponible".to_string());
-    }
-    let mut password = output.stdout;
-    if password.last() == Some(&b'\n') {
-        password.pop();
-    }
-    if password.last() == Some(&b'\r') {
-        password.pop();
-    }
-    if password.is_empty() {
-        return Err("Clé Claude Desktop vide".to_string());
-    }
-    Ok(password)
-}
-
 fn decode_cookie(cookie: &StoredCookie, version: u32, key: &[u8; 16]) -> Result<String, String> {
     if cookie.host != COOKIE_HOST && cookie.host != "claude.ai" {
         return Err("Hôte du cookie Claude Desktop invalide".to_string());
@@ -143,14 +110,8 @@ fn decode_cookie(cookie: &StoredCookie, version: u32, key: &[u8; 16]) -> Result<
     if !cookie.value.is_empty() {
         return Ok(cookie.value.clone());
     }
-    let encrypted = cookie
-        .encrypted_value
-        .strip_prefix(b"v10")
-        .ok_or("Chiffrement des cookies Claude Desktop non pris en charge")?;
-    let mut buffer = encrypted.to_vec();
-    let plaintext = cbc::Decryptor::<aes::Aes128>::new(key.into(), (&[b' '; 16]).into())
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
-        .map_err(|_| "Déchiffrement de la session Claude Desktop impossible")?;
+    let mut buffer = cookie.encrypted_value.clone();
+    let plaintext = safe_storage::decrypt(&mut buffer, key)?;
     // Chromium 24+ binds every encrypted cookie to its host with a SHA-256 prefix.
     let plaintext = if version >= 24 {
         let hash = Sha256::digest(cookie.host.as_bytes());
@@ -279,7 +240,7 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes::cipher::BlockEncryptMut;
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
     use serde_json::json;
 
     fn cookie_fixture(host: &str, version: u32) -> StoredCookie {

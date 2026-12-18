@@ -12,7 +12,6 @@ The following files are adapted from [Lobe Icons](https://github.com/lobehub/lob
 
 - `src/assets/ai-logos/claude.svg`
 - `src/assets/ai-logos/codex.svg`
-- `src/assets/ai-logos/cursor.svg`
 
 Lobe Icons is distributed under the MIT License:
 
@@ -37,6 +36,9 @@ Lobe Icons is distributed under the MIT License:
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+`src/assets/ai-logos/grok-build.png` is the Grok Build application icon from
+the macOS app bundle (formerly Cursor). It is not part of Lobe Icons.
 
 Codex and OpenAI are trademarks of OpenAI. Claude and Anthropic are trademarks
 of Anthropic. Cursor is a trademark of Anysphere. The icons identify the

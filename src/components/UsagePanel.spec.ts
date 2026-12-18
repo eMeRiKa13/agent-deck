@@ -44,7 +44,7 @@ describe('usage priorities and countdowns', () => {
     expect(claude.get('.quota-card__percent').text()).toContain('46')
     expect(claude.findAll('.quota-window__reset')).toHaveLength(2)
     const cursor = wrapper.get('[data-provider="cursor"]')
-    expect(cursor.get('.quota-card__windows').text()).toContain('Modèles Cursor')
+    expect(cursor.get('.quota-card__windows').text()).toContain('Modèles Grok Build')
     expect(cursor.get('.quota-card__windows').text()).toContain('Autres modèles')
     expect(cursor.get('.quota-card__windows').classes()).toContain('quota-card__windows--split')
     expect(wrapper.findAll('[aria-haspopup="dialog"]')).toHaveLength(3)

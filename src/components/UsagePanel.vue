@@ -30,7 +30,7 @@ const cards = computed(() => props.providers.map(({ id, name }) => {
   const offers = activeOffers(quota?.resetOffers, now.value.getTime())
   const expiry = offers[0]?.expiresAtMs
   const date = expiry && formatOfferExpiry(expiry, now.value.getTime(), currentLocale.value, t)
-  const update = props.updates?.[id]
+  const update = windows.length ? props.updates?.[id] : undefined
   // A scoped weekly limit supplements the headline total; never add percentages.
   const headline = windows.length === 1 ? windows[0]
     : windows.find((window) => window.id === 'claude-week')
@@ -60,6 +60,9 @@ const lastUpdate = computed(() => {
           <div class="quota-card__identity">
             <strong>{{ card.name }}</strong>
             <span v-if="card.staleTime" class="quota-stale">{{ t('usage.stale', { time: card.staleTime }) }}</span>
+            <span v-else-if="card.quota && !card.windows.length" class="quota-card__local-plan">
+              {{ t('usage.localPlan', { plan: planLabel(card.quota) }) }}
+            </span>
             <span v-else-if="card.quota" class="quota-card__plan">
               {{ planLabel(card.quota) }}<template v-if="card.id === 'codex'"> · {{ t('usage.shared') }}</template>
             </span>
@@ -67,7 +70,7 @@ const lastUpdate = computed(() => {
           <strong v-if="card.headline" class="quota-card__percent">
             {{ percent.format(card.headline.usedPercent / 100) }}
           </strong>
-          <button v-if="card.quota" type="button" class="quota-card__open" aria-haspopup="dialog"
+          <button v-if="card.windows.length" type="button" class="quota-card__open" aria-haspopup="dialog"
             :aria-label="t('usage.details', { provider: card.name })" @click="selectedId = card.id">
             <ChevronRightIcon :size="24" aria-hidden="true" />
           </button>
@@ -88,7 +91,7 @@ const lastUpdate = computed(() => {
       </article>
     </div>
     <footer v-if="lastUpdate" class="usage-panel__date">{{ t('usage.measured', { date: lastUpdate }) }}</footer>
-    <QuotaDetails v-if="selected?.quota" :quota="selected.quota" :name="selected.name"
+    <QuotaDetails v-if="selected?.quota && selected.windows.length" :quota="selected.quota" :name="selected.name"
       :offers="selected.offers" :now-ms="now.getTime()" :update="selected.update" @close="selectedId = undefined" />
   </aside>
 </template>

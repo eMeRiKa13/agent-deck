@@ -1,3 +1,4 @@
+import { providerNames } from '@/domain/dashboard'
 import type {
   ActivityGroup,
   ActivityItem,
@@ -35,9 +36,9 @@ function createSnapshot(): DashboardSnapshot {
   return {
     refreshedAtMs: now,
     providers: [
-      { id: 'codex', name: 'Codex', shortName: 'CX', accent: '#111111', connected: true },
-      { id: 'claude', name: 'Claude', shortName: 'CL', accent: '#d97757', connected: true },
-      { id: 'cursor', name: 'Cursor', shortName: 'CU', accent: '#6d5dfc', connected: true },
+      { id: 'codex', name: providerNames.codex, shortName: 'CX', accent: '#111111', connected: true },
+      { id: 'claude', name: providerNames.claude, shortName: 'CL', accent: '#d97757', connected: true },
+      { id: 'cursor', name: providerNames.cursor, shortName: 'GB', accent: '#111111', connected: true },
     ],
     sessions: [
       {

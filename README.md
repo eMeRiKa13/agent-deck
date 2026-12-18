@@ -4,7 +4,7 @@
 
 # Agent Deck
 
-Agent Deck is a read-only macOS dashboard that brings your Codex, Claude, and Cursor activity into one place.
+Agent Deck is a read-only macOS dashboard that brings your Codex, Claude, and Grok Build activity into one place.
 
 Agent Deck is an independent source project. It is not affiliated with,
 endorsed by, or sponsored by OpenAI, Anthropic, Anysphere, GitHub, or Corsair.
@@ -15,7 +15,7 @@ It was built specifically for the [CORSAIR XENEON EDGE 14.5-inch LCD touchscreen
 
 ## A companion display for AI coding sessions
 
-Codex, Claude, and Cursor each keep their conversations and usage information in a different place. Agent Deck turns those separate sources into a single, glanceable workspace.
+Codex, Claude, and Grok Build each keep their conversations and usage information in a different place. Agent Deck turns those separate sources into a single, glanceable workspace.
 
 The app is designed to stay open beside your main display or on a dedicated touchscreen. At a glance, you can see which agents are working, which sessions need attention, what happened in the selected conversation, and how much of each subscription quota you have used.
 
@@ -23,7 +23,7 @@ Agent Deck is intentionally passive. It does not create sessions, send prompts, 
 
 ## What you can monitor
 
-- Recent Codex, Claude, and Cursor sessions in one unified list.
+- Recent Codex, Claude, and Grok Build sessions in one unified list.
 - Working, waiting, completed, and attention-required states.
 - The selected conversation’s summary, recent events, model, branch, duration, and token count.
 - Available plan limits, reset times, credits, and usage measurements.
@@ -42,14 +42,14 @@ Agent Deck has no account system and no dedicated cloud service. Its Rust adapte
 | --- | --- | --- |
 | Codex | `~/.codex/state_5.sqlite` and JSONL rollouts | The `codex app-server` bundled with the Codex app |
 | Claude | `~/.claude/projects` and Claude Desktop session metadata | Live Claude Desktop usage using its signed-in session, with Anthropic OAuth as fallback |
-| Cursor | Cursor’s local `state.vscdb` database | Cursor’s usage summary using the existing local session |
+| Grok Build | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | Usage summary using the existing local session |
 
 Local databases are opened in read-only mode. Conversation titles, summaries,
 activity, project names, and usage measurements are serialized to the local Vue
 interface for display. Credentials and tokens remain in the Rust backend and
 are never serialized to Vue or written by Agent Deck.
 
-> These local formats are implementation details rather than stable public APIs. Updates to Codex, Claude, or Cursor may require adapter changes.
+> These local formats are implementation details rather than stable public APIs. Updates to Codex, Claude, or Grok Build may require adapter changes.
 
 ### Network access
 
@@ -62,11 +62,17 @@ to retrieve account and quota information:
 | Codex | The local `codex app-server` process | Read the authenticated account and rate limits. The Codex process manages its own provider connection. |
 | Claude | `https://api.anthropic.com/api/oauth/usage` | Read OAuth usage windows when local credentials are available. |
 | Claude Desktop | `https://claude.ai/api/organizations` and `/api/organizations/{id}/usage` | Read the active Desktop organization's current limits using its existing session. |
-| Cursor | `https://cursor.com/api/usage-summary` and `https://cursor.com/api/auth/me` | Read plan usage and account metadata using the existing local session. |
+| Grok Build | `https://cursor.com/api/usage-summary` and `https://cursor.com/api/auth/me` | Read plan usage and account metadata using the existing local session. |
 
 The About panel can open allow-listed GitHub, Enchanter, and Corsair pages after
 you select their links. The Vue frontend cannot initiate arbitrary external
 connections.
+
+Grok Build (formerly Cursor) still uses the Cursor storage directory. For an
+encrypted IDE session, macOS may ask for access to **Cursor Safe Storage**.
+The Rust adapter uses only the active access token and never refreshes it.
+If usage is unavailable, an active plan reported by the IDE is labeled as local
+data, without showing estimated percentages or a new measurement time.
 
 On macOS, live Claude Desktop usage reads only the `sessionKey` and
 `lastActiveOrg` cookies from Claude's own cookie database, opened read-only.
@@ -88,7 +94,7 @@ are available by tapping a provider to open its read-only detail panel. Claude�
 Fable limit stays visible alongside the weekly quota when reported. Missing quotas
 are marked unavailable, and cached readings are flagged if a quota refresh fails.
 Codex windows are named from their actual
-duration; Cursor's monthly model allowances share the reported billing-cycle end.
+duration; Grok Build's monthly model allowances share the reported billing-cycle end.
 
 Free full-reset offers are shown only when explicitly returned by the provider:
 Codex's `rateLimitResetCredits`, or Claude's `cedar_ember.grants` from the usage
@@ -171,7 +177,7 @@ PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path src-tauri/Cargo.toml --
 src/                    Vue interface and browser demo data
 src/components/         Dashboard components
 src/composables/        Polling and application state
-src-tauri/src/providers Codex, Claude, and Cursor adapters
+src-tauri/src/providers Codex, Claude, and Grok Build adapters
 src-tauri/              Tauri configuration and Rust backend
 ```
 

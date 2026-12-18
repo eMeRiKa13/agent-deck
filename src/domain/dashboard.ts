@@ -1,5 +1,11 @@
 // Shared dashboard contract mirrored by the Rust serialization model in src-tauri/src/domain.rs.
 export type ProviderId = 'codex' | 'claude' | 'cursor'
+export const providerNames: Record<ProviderId, string> = {
+  codex: 'Codex',
+  claude: 'Claude',
+  cursor: 'Grok Build',
+}
+
 export type SessionStatus = 'working' | 'waiting' | 'completed' | 'attention'
 
 export interface UiMessage {

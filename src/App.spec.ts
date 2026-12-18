@@ -39,7 +39,7 @@ describe('Agent dashboard', () => {
 
     expect(wrapper.text()).toContain('Codex')
     expect(wrapper.text()).toContain('Claude')
-    expect(wrapper.text()).toContain('Cursor')
+    expect(wrapper.text()).toContain('Grok Build')
 
     const cursorSession = wrapper
       .findAll('[data-session-row]')
@@ -210,6 +210,32 @@ describe('Agent dashboard', () => {
     await refresh.trigger('click')
     await flushPromises()
     expect(wrapper.find('.quota-stale').exists()).toBe(false)
+  })
+
+  it('replaces Grok Build meters with the local plan until usage is available again', async () => {
+    const snapshot = await new DemoProviderAdapter().getSnapshot()
+    const quota = snapshot.quotas.find(({ provider }) => provider === 'cursor')!
+    const local = { ...quota, plan: 'Pro', windows: [], cost: undefined }
+    vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot')
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({ ...snapshot, quotas: [local] })
+      .mockResolvedValueOnce(snapshot)
+    const wrapper = mountApp()
+    await flushPromises()
+    const card = wrapper.get('[data-provider="cursor"]')
+    expect(card.get('[role="img"]').attributes('aria-label')).toBe('Grok Build')
+    const refresh = wrapper.get('[data-refresh-control]')
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(card.text()).toContain('Pro · source locale')
+    expect(card.text()).toContain('Quota indisponible')
+    expect(card.find('[role="progressbar"]').exists()).toBe(false)
+    expect(card.find('button').exists()).toBe(false)
+    expect(card.find('.quota-stale').exists()).toBe(false)
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(card.findAll('[role="progressbar"]')).toHaveLength(2)
+    expect(card.find('.quota-card__local-plan').exists()).toBe(false)
   })
 
   it('keeps a quota warning when no previous quota value exists', async () => {
@@ -532,7 +558,7 @@ describe('Agent dashboard', () => {
     const quotaCards = wrapper.findAll('.quota-card')
     const codexCard = quotaCards.find((card) => card.text().includes('Codex'))
     const claudeCard = quotaCards.find((card) => card.text().includes('Claude'))
-    const cursorCard = quotaCards.find((card) => card.text().includes('Cursor'))
+    const cursorCard = quotaCards.find((card) => card.text().includes('Grok Build'))
 
     expect(codexCard?.get('.quota-card__windows').classes())
       .toContain('quota-card__windows--single')

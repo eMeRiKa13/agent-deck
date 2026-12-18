@@ -17,7 +17,7 @@ import ProviderMark from '@/components/ProviderMark.vue'
 import SessionActivityGroup from '@/components/SessionActivityGroup.vue'
 import SessionTokenUsage from '@/components/SessionTokenUsage.vue'
 import StatusPill from '@/components/StatusPill.vue'
-import type { AgentSession, SessionStatus } from '@/domain/dashboard'
+import { providerNames, type AgentSession, type SessionStatus } from '@/domain/dashboard'
 import type { SupportedLocale } from '@/i18n'
 import {
   formatCompactNumber,
@@ -39,12 +39,6 @@ const { session, compact = false, open = false } = defineProps<{
 const emit = defineEmits<{
   close: []
 }>()
-
-const providerNames = {
-  codex: 'Codex',
-  claude: 'Claude',
-  cursor: 'Cursor',
-} as const
 
 const statusMessages: Record<SessionStatus, { title: string, body: string }> = {
   working: { title: 'detail.workingTitle', body: 'detail.workingBody' },
