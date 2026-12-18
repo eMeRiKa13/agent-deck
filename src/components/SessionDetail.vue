@@ -7,10 +7,12 @@ import {
   GitBranchIcon,
   ListTreeIcon,
   WrenchIcon,
-  XIcon,
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import PanelCloseButton from '@/components/PanelCloseButton.vue'
+import PanelHeading from '@/components/PanelHeading.vue'
+import PanelTitle from '@/components/PanelTitle.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
 import SessionActivityGroup from '@/components/SessionActivityGroup.vue'
 import SessionTokenUsage from '@/components/SessionTokenUsage.vue'
@@ -158,7 +160,7 @@ const providerFacts = computed(() => {
 })
 
 const panel = useTemplateRef<HTMLElement>('panel')
-const closeButton = useTemplateRef<HTMLButtonElement>('closeButton')
+const closeButton = useTemplateRef<InstanceType<typeof PanelCloseButton>>('closeButton')
 let previousActiveElement: HTMLElement | null = null
 
 const focusableSelector = [
@@ -239,7 +241,7 @@ function handleKeydown(event: KeyboardEvent) {
             <span>{{ providerNames[session.provider] }}</span>
             <StatusPill :status="session.status" />
           </div>
-          <h1>{{ translatedTitle }}</h1>
+          <PanelTitle as="h1" class="conversation-header__title">{{ translatedTitle }}</PanelTitle>
           <div class="conversation-header__meta">
             <span>{{ translateUiText(session.project, t) }}</span>
             <span v-if="session.branch"><GitBranchIcon :size="14" />{{ session.branch }}</span>
@@ -247,16 +249,13 @@ function handleKeydown(event: KeyboardEvent) {
           </div>
         </div>
       </div>
-      <button
+      <PanelCloseButton
         v-if="compact"
         ref="closeButton"
-        type="button"
         class="conversation-panel__close"
-        :aria-label="t('detail.close')"
+        :label="t('detail.close')"
         @click="emit('close')"
-      >
-        <XIcon :size="22" />
-      </button>
+      />
     </header>
 
     <div class="conversation-body">
@@ -309,13 +308,13 @@ function handleKeydown(event: KeyboardEvent) {
       </details>
 
       <section class="session-activity" :aria-label="t('detail.activity')">
-        <header class="session-activity__header">
-          <div>
-            <span>{{ t('detail.activity') }}</span>
-            <strong>{{ t('detail.activityCount', { count: activityCount }, activityCount) }}</strong>
-          </div>
-          <span v-if="session.activityTruncated">{{ t('detail.activityTruncated') }}</span>
-        </header>
+        <PanelHeading
+          secondary
+          class="session-activity__header"
+          :title="t('detail.activity')"
+          :count="t('detail.activityCount', { count: activityCount }, activityCount)"
+          :caption="session.activityTruncated ? t('detail.activityTruncated') : undefined"
+        />
 
         <div v-if="recentActivityGroups.length" class="activity-groups">
           <SessionActivityGroup

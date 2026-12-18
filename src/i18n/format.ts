@@ -96,7 +96,7 @@ export function formatOfferExpiry(timestampMs: number, nowMs: number, locale: Su
     && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
   if (sameDay(expiry, today)) return t('usage.expiresToday')
   if (sameDay(expiry, tomorrow)) return t('usage.expiresTomorrow')
-  return t('usage.expiresOn', { date: new Intl.DateTimeFormat(localeTag(locale), { day: 'numeric', month: 'short' }).format(expiry) })
+  return new Intl.DateTimeFormat(localeTag(locale), { day: 'numeric', month: 'short' }).format(expiry)
 }
 
 export function formatOfferExpiryTime(timestampMs: number, locale: SupportedLocale, t: FormatTranslation): string {

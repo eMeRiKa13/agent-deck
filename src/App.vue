@@ -20,6 +20,7 @@ const currentLocale = computed(() => locale.value as SupportedLocale)
 const mode = useColorMode()
 const {
   snapshot,
+  quotaUpdates,
   sessions,
   selectedSession,
   selectedSessionId,
@@ -157,6 +158,7 @@ function openAbout() {
           :session="selectedSession"
         />
         <UsagePanel
+          :updates="quotaUpdates"
           :quotas="snapshot.quotas"
           :providers="snapshot.providers"
           :inert="isSessionDetailModal"

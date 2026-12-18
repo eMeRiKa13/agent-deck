@@ -2,6 +2,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useTimeoutPoll } from '@vueuse/core'
 import { createProviderAdapter } from '@/data/tauri'
+import type { QuotaUpdate } from '@/domain/usage'
 import type { AgentSession, DashboardSnapshot, ProviderId, SessionStatus, UiText } from '@/domain/dashboard'
 import type { SupportedLocale } from '@/i18n'
 import { localeTag, translateUiText } from '@/i18n/format'
@@ -40,6 +41,8 @@ export function useDashboard() {
   const adapter = createProviderAdapter()
   const { t, locale } = useI18n({ useScope: 'global' })
   const snapshot = ref<DashboardSnapshot | null>(null)
+  // Session refreshes must never advance the timestamp of a cached quota.
+  const quotaUpdates = ref<Partial<Record<ProviderId, QuotaUpdate>>>({})
   const activeProvider = ref<ProviderId | 'all'>('all')
   const selectedSessionId = ref('')
   const search = ref('')
@@ -97,17 +100,22 @@ export function useDashboard() {
       if (includeQuotas) {
         const providersWithQuota = new Set(nextSnapshot.quotas.map((quota) => quota.provider))
         nextSnapshot.providers.forEach((provider) => {
+          const previous = quotaUpdates.value[provider.id]
           if (providersWithQuota.has(provider.id)) {
+            quotaUpdates.value[provider.id] = { at: nextSnapshot.refreshedAtMs, stale: false }
             quotaErrors.delete(provider.id)
-          } else if (provider.error) {
-            quotaErrors.set(provider.id, provider.error)
           } else {
-            quotaErrors.delete(provider.id)
+            if (previous) previous.stale = true
+            if (provider.error) quotaErrors.set(provider.id, provider.error)
+            else quotaErrors.delete(provider.id)
           }
         })
       }
       snapshot.value = mergeDashboardSnapshot(snapshot.value, nextSnapshot, includeQuotas, quotaErrors)
     } catch (reason) {
+      if (includeQuotas) {
+        for (const update of Object.values(quotaUpdates.value)) update.stale = true
+      }
       error.value = reason instanceof Error ? reason.message : String(reason)
     }
   }
@@ -172,6 +180,7 @@ export function useDashboard() {
 
   return {
     snapshot,
+    quotaUpdates,
     sessions,
     selectedSession,
     selectedSessionId,

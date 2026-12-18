@@ -3,14 +3,15 @@ import {
   ArrowUpRightIcon,
   MonitorIcon,
   ShieldCheckIcon,
-  XIcon,
 } from '@lucide/vue'
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import enchanterFavicon from '@/assets/branding/enchanter-favicon.ico'
 import githubInvertocatBlack from '@/assets/branding/github-invertocat-black.svg'
 import githubInvertocatWhite from '@/assets/branding/github-invertocat-white.svg'
 import AgentDeckMark from '@/components/AgentDeckMark.vue'
+import PanelCloseButton from '@/components/PanelCloseButton.vue'
+import PanelTitle from '@/components/PanelTitle.vue'
 import { APP_VERSION, openExternalLink, type ExternalLinkId, type ExternalLinkLocale } from '@/config/about'
 
 const props = defineProps<{
@@ -23,7 +24,7 @@ const emit = defineEmits<{
 
 const { t, locale } = useI18n({ useScope: 'global' })
 const panel = ref<HTMLElement | null>(null)
-const closeButton = ref<HTMLButtonElement | null>(null)
+const closeButton = useTemplateRef<InstanceType<typeof PanelCloseButton>>('closeButton')
 let previousActiveElement: HTMLElement | null = null
 
 const focusableSelector = [
@@ -109,7 +110,7 @@ async function handleExternalLink(linkId: ExternalLinkId) {
           <div class="about-panel__identity">
             <AgentDeckMark />
             <div>
-              <h2 id="about-title">{{ t('app.name') }}</h2>
+              <PanelTitle id="about-title" secondary>{{ t('app.name') }}</PanelTitle>
               <span>{{ t('about.version', { version: APP_VERSION }) }}</span>
               <span class="about-panel__local" data-about-local-only>
                 <ShieldCheckIcon :size="13" aria-hidden="true" />
@@ -117,16 +118,12 @@ async function handleExternalLink(linkId: ExternalLinkId) {
               </span>
             </div>
           </div>
-          <button
+          <PanelCloseButton
             ref="closeButton"
-            type="button"
-            class="about-panel__close"
             data-about-close
-            :aria-label="t('about.close')"
+            :label="t('about.close')"
             @click="emit('close')"
-          >
-            <XIcon :size="21" />
-          </button>
+          />
         </header>
 
         <div class="about-panel__body">

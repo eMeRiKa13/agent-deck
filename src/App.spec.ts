@@ -49,6 +49,22 @@ describe('Agent dashboard', () => {
     expect(wrapper.find('.conversation-header h1').text()).toBe('Corriger l’indexation des conversations')
   })
 
+  it('keeps panel titles and counters separate from the session names', async () => {
+    const wrapper = mountApp()
+    await flushPromises()
+
+    expect(wrapper.get('.session-column h2.panel-title').text()).toBe('Sessions récentes')
+    expect(wrapper.get('.usage-panel h2.panel-title').text()).toBe('Utilisation')
+    expect(wrapper.find('[data-session-row] .panel-title').exists()).toBe(false)
+    await wrapper.get('[data-session-row]').trigger('click')
+    expect(wrapper.get('.conversation-header h1.panel-title').text()).toBe('Construire le tableau de bord agents')
+    expect(wrapper.get('.session-activity h2.panel-title').text()).toBe('Activité récente')
+    expect(wrapper.get('.session-activity .panel-heading__count').text()).toBe('4 éléments')
+    await wrapper.get('.conversation-panel__close').trigger('click')
+    await wrapper.get('input[type="search"]').setValue('aucun résultat possible')
+    expect(wrapper.get('.session-column .panel-heading__count').text()).toBe('0')
+  })
+
   it('renders sessions as flat two-line rows without the duration', async () => {
     const wrapper = mountApp()
     await flushPromises()
@@ -178,6 +194,24 @@ describe('Agent dashboard', () => {
     expect(codexProvider?.attributes('title')).toContain('Certaines données Codex sont indisponibles')
   })
 
+  it('flags only cached quotas after a partial refresh and clears the warning on recovery', async () => {
+    const snapshot = await new DemoProviderAdapter().getSnapshot()
+    vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot')
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({ ...snapshot, quotas: snapshot.quotas.slice(1) })
+      .mockResolvedValueOnce(snapshot)
+    const wrapper = mountApp()
+    await flushPromises()
+    const refresh = wrapper.get('[data-refresh-control]')
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.quota-stale')).toHaveLength(1)
+    expect(wrapper.get('[data-provider="codex"] .quota-stale').text()).toContain('Dernière mesure')
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.quota-stale').exists()).toBe(false)
+  })
+
   it('keeps a quota warning when no previous quota value exists', async () => {
     vi.useFakeTimers()
     const demoSnapshot = await new DemoProviderAdapter().getSnapshot()
@@ -305,7 +339,7 @@ describe('Agent dashboard', () => {
     expect(wrapper.text()).not.toContain('Arrêter')
     expect(wrapper.find('[aria-label="Copier le lien"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="Plus d’options"]').exists()).toBe(false)
-    expect(wrapper.find('.quota-card__header button').exists()).toBe(false)
+    expect(wrapper.findAll('.quota-card button:not([aria-haspopup="dialog"])')).toHaveLength(0)
     expect(wrapper.find('.profile-button').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Rythme soutenu')
   })
@@ -340,7 +374,8 @@ describe('Agent dashboard', () => {
 
     expect(wrapper.find('[data-nav-item]').exists()).toBe(false)
     expect(wrapper.find('.local-indicator').exists()).toBe(false)
-    expect(wrapper.get('.app-sidebar').text()).toBe('Agent Deck')
+    expect(wrapper.get('.app-sidebar').text()).toBe('')
+    expect(wrapper.get('.dashboard-topbar__brand').text()).toBe('Agent Deck')
     const allAgents = wrapper.get('[data-provider-filter="all"]')
     expect(allAgents.attributes('aria-label')).toBe('Tous les agents')
     expect(allAgents.attributes('aria-pressed')).toBe('true')

@@ -84,7 +84,10 @@ requiring a separate CLI installation.
 
 Usage percentages consistently mean **used**, with a live countdown until each
 provider-reported reset. Exact dates, credits, costs, and model-specific limits
-are available in expandable details. Codex windows are named from their actual
+are available by tapping a provider to open its read-only detail panel. Claude’s
+Fable limit stays visible alongside the weekly quota when reported. Missing quotas
+are marked unavailable, and cached readings are flagged if a quota refresh fails.
+Codex windows are named from their actual
 duration; Cursor's monthly model allowances share the reported billing-cycle end.
 
 Free full-reset offers are shown only when explicitly returned by the provider:

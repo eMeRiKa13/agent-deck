@@ -3,6 +3,7 @@ import { CheckIcon, SearchIcon, SlidersHorizontalIcon } from '@lucide/vue'
 import { computed, nextTick, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onClickOutside, onKeyStroke } from '@vueuse/core'
+import PanelHeading from '@/components/PanelHeading.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
 import StatusPill from '@/components/StatusPill.vue'
 import type { AgentSession, SessionStatus } from '@/domain/dashboard'
@@ -90,10 +91,7 @@ const emit = defineEmits<{
 
 <template>
   <section class="session-column" :aria-label="t('sessions.aria')">
-    <div class="panel-heading">
-      <h2>{{ t('sessions.recent') }}</h2>
-      <span class="panel-heading__count">{{ sessions.length }}</span>
-    </div>
+    <PanelHeading :title="t('sessions.recent')" :count="sessions.length" />
 
     <div ref="filterContainer" class="session-search">
       <SearchIcon :size="15" />
