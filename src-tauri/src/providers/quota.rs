@@ -90,19 +90,40 @@ pub(super) async fn get_json(request: RequestBuilder) -> Result<Value, QuotaErro
                 QuotaError::Temporary
             }
         })?;
+    read_json(response).await
+}
+
+async fn read_json(mut response: reqwest::Response) -> Result<Value, QuotaError> {
     check_status(response.status())?;
-    response.json().await.map_err(|error| {
-        if error.is_timeout() || error.is_body() {
-            QuotaError::Temporary
-        } else {
-            QuotaError::Invalid
+    const MAX_BODY: usize = 2 * 1024 * 1024;
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_BODY as u64)
+    {
+        return Err(QuotaError::Invalid);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| QuotaError::Temporary)? {
+        if chunk.len() > MAX_BODY - bytes.len() {
+            return Err(QuotaError::Invalid);
         }
-    })
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| QuotaError::Invalid)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounds_quota_payloads_without_relying_on_content_length() {
+        let reply = |body: Vec<u8>| reqwest::Response::from(tauri::http::Response::new(body));
+        let mut bytes = br#"{"percent":0}"#.to_vec();
+        assert_eq!(read_json(reply(bytes.clone())).await.unwrap()["percent"], 0);
+        bytes.resize(2 * 1024 * 1024 + 1, b' ');
+        assert_eq!(read_json(reply(bytes)).await, Err(QuotaError::Invalid));
+    }
 
     #[test]
     fn distinguishes_denials_redirects_and_temporary_failures() {

@@ -1,30 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
-  "description": "Minimal permissions for Agent Deck.",
-  "windows": ["main"],
+  "description": "Dashboard commands and title bar gestures in the local main WebView.",
+  "local": true,
+  "webviews": ["main"],
   "permissions": [
-    "core:default",
+    "allow-get-dashboard-snapshot",
+    "allow-open-external-link",
     "core:window:allow-start-dragging",
-    {
-      "identifier": "opener:allow-open-url",
-      "allow": [
-        {
-          "url": "https://enchanter.gg/en/"
-        },
-        {
-          "url": "https://enchanter.gg/fr/"
-        },
-        {
-          "url": "https://github.com/eMeRiKa13/agent-deck"
-        },
-        {
-          "url": "https://www.corsair.com/us/en/p/monitors/cc-9011311-ww/corsair-xeneon-edge-14-5-lcd-touchscreen-white-cc-9011311-ww"
-        },
-        {
-          "url": "https://www.corsair.com/fr/fr/p/monitors/cc-9011311-ww/corsair-xeneon-edge-14-5-lcd-touchscreen-white-cc-9011311-ww"
-        }
-      ]
-    }
+    "core:window:allow-internal-toggle-maximize"
   ]
 }

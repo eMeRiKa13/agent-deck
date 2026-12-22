@@ -76,39 +76,85 @@ pub fn reset_at_ms_from_iso(timestamp: Option<&str>) -> Option<i64> {
         .map(|value| value.timestamp_millis())
 }
 
-/// Read complete trailing records from a large UTF-8 line-oriented file.
-pub fn tail_lines(path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
+// The macOS kernel rejects links in any component, including a parent swapped
+// between discovery and open. Non-blocking open also avoids waiting on a FIFO.
+pub fn regular_file(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+pub fn read_limited(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    regular_file(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+pub const READ_ONLY: rusqlite::OpenFlags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+    .union(rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW);
+
+#[derive(Debug)]
+pub struct Tail {
+    pub lines: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Ignore a partial leading record before decoding. Limit the actual read even
+/// when the provider keeps appending after the initial metadata check.
+pub fn tail_lines(path: &Path, max_bytes: u64, max_records: usize) -> Result<Tail, String> {
+    let mut file = regular_file(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let start = size.saturating_sub(max_bytes);
-    let read_start = start.saturating_sub(1);
-    file.seek(SeekFrom::Start(read_start))
+    let offset = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(offset))
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(size - offset)
+        .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-
-    // Drop the partial leading record before decoding so an arbitrary byte offset cannot split UTF-8.
-    let complete_lines = if start == 0 {
-        bytes.as_slice()
-    } else if bytes.first() == Some(&b'\n') {
-        &bytes[1..]
+    let complete = if start == 0 {
+        &bytes[..]
     } else {
-        let newline = bytes
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|index| index + 1)
-            .unwrap_or(bytes.len());
-        &bytes[newline..]
+        bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap_or_default()
     };
-    let content = std::str::from_utf8(complete_lines)
-        .map_err(|error| format!("Contenu UTF-8 invalide dans {} : {error}", path.display()))?;
-    Ok(content.lines().map(str::to_string).collect())
+    let content =
+        std::str::from_utf8(complete).map_err(|_| "Contenu UTF-8 invalide".to_string())?;
+    let mut records = content.lines().rev();
+    let mut lines: Vec<_> = records
+        .by_ref()
+        .take(max_records)
+        .map(str::to_owned)
+        .collect();
+    lines.reverse();
+    Ok(Tail {
+        lines,
+        truncated: start > 0 || records.next().is_some(),
+    })
 }
 
 /// Round and constrain provider percentages to the UI's 0–100 range.
 pub fn clamp_percent(value: f64) -> u8 {
     value.clamp(0.0, 100.0).round() as u8
+}
+
+// macOS exposes the test directory through /var, a link to /private/var.
+// Resolve only this trusted test root, never a provider-supplied path.
+#[cfg(test)]
+pub fn test_dir() -> std::path::PathBuf {
+    std::env::temp_dir().canonicalize().unwrap()
 }
 
 #[cfg(test)]
@@ -122,12 +168,40 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock after Unix epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::utils::test_dir().join(format!(
             "agent-deck-{name}-{}-{unique}.jsonl",
             std::process::id()
         ));
         fs::write(&path, content).expect("write temporary file");
         path
+    }
+
+    #[test]
+    fn oversized_files_and_old_records_do_not_enter_the_snapshot() {
+        let path = temporary_file("bounded", b"one\ntwo\nthree\n");
+        assert!(read_limited(&path, 13).is_err());
+        assert_eq!(read_limited(&path, 14).unwrap().len(), 14);
+        let tail = tail_lines(&path, 100, 2).unwrap();
+        assert!(tail.truncated);
+        assert_eq!(tail.lines, ["two", "three"]);
+        let exact = tail_lines(&path, 10, 10).unwrap();
+        assert_eq!(exact.lines, ["two", "three"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuses_linked_files_and_directories() {
+        let path = temporary_file("ordinary", b"fixture");
+        let link = path.with_extension("alias");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(regular_file(&link).is_err());
+        assert!(rusqlite::Connection::open_with_flags(&link, READ_ONLY).is_err());
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(path.parent().unwrap(), &link).unwrap();
+        assert!(regular_file(&link.join(path.file_name().unwrap())).is_err());
+        fs::remove_file(link).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -137,17 +211,18 @@ mod tests {
         let emoji_offset = content.find('😀').expect("emoji offset") as u64;
         let max_bytes = content.len() as u64 - emoji_offset - 1;
 
-        let lines = tail_lines(&path, max_bytes).expect("valid UTF-8 tail");
+        let lines = tail_lines(&path, max_bytes, 10).expect("valid UTF-8 tail");
 
         fs::remove_file(path).ok();
-        assert_eq!(lines, ["first complete", "second complete"]);
+        assert!(lines.truncated);
+        assert_eq!(lines.lines, ["first complete", "second complete"]);
     }
 
     #[test]
     fn tail_lines_reports_invalid_utf8_in_complete_records() {
         let path = temporary_file("invalid-utf8", b"valid\ninvalid \xff\n");
 
-        let error = tail_lines(&path, 1_024).expect_err("invalid UTF-8 should be reported");
+        let error = tail_lines(&path, 1_024, 10).expect_err("invalid UTF-8 should be reported");
 
         fs::remove_file(path).ok();
         assert!(error.contains("UTF-8 invalide"));

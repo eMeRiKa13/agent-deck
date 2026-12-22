@@ -21,14 +21,11 @@ export const EXTERNAL_LINKS = {
 export type ExternalLinkId = keyof typeof EXTERNAL_LINKS
 export type ExternalLinkLocale = keyof (typeof EXTERNAL_LINKS)[ExternalLinkId]
 
-export const ALLOWED_EXTERNAL_URLS = [...new Set(
-  Object.values(EXTERNAL_LINKS).flatMap(urls => Object.values(urls)),
-)]
-
 export function resolveExternalLink(linkId: ExternalLinkId, locale: ExternalLinkLocale) {
-  const urls = EXTERNAL_LINKS[linkId]
-  if (!urls) throw new Error(`External link is not allowed: ${linkId}`)
-  return urls[locale]
+  if (!Object.hasOwn(EXTERNAL_LINKS, linkId) || !Object.hasOwn(EXTERNAL_LINKS[linkId], locale)) {
+    throw new Error('External link is not allowed')
+  }
+  return EXTERNAL_LINKS[linkId][locale]
 }
 
 export async function openExternalLink(linkId: ExternalLinkId, locale: ExternalLinkLocale) {

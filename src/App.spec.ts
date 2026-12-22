@@ -428,6 +428,28 @@ describe('Agent dashboard', () => {
     expect(wrapper.findAll('.session-row--selected')).toHaveLength(1)
   })
 
+  it('renders provider markup and links as passive text with a partial history label', async () => {
+    const snapshot = await new DemoProviderAdapter().getSnapshot()
+    const session = snapshot.sessions[0]
+    session.title = '<strong>Sample</strong>'
+    session.summary = '[Read](https://example.test/)'
+    session.activityTruncated = true
+    const event = session.activityGroups[0].items[0]
+    event.title = '<a href="https://example.test/">Test</a>'
+    event.body = '<img src="https://example.test/fixture.png">'
+    vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot').mockResolvedValueOnce(snapshot)
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const wrapper = mountApp()
+    await flushPromises()
+    await wrapper.get('[data-session-row]').trigger('click')
+    const panel = wrapper.get('.conversation-panel')
+    for (const text of [session.title, session.summary, event.title, event.body, 'Historique partiel']) {
+      expect(panel.text()).toContain(text)
+    }
+    expect(panel.find('a, iframe, img[src^="https:"]').exists()).toBe(false)
+    expect(open).not.toHaveBeenCalled()
+  })
+
   it('keeps the dashboard read-only', async () => {
     const wrapper = mountApp()
     await flushPromises()

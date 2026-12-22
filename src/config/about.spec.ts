@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import mainCapability from '../../src-tauri/capabilities/main.json'
 import tauriConfig from '../../src-tauri/tauri.conf.json'
 import {
-  ALLOWED_EXTERNAL_URLS,
   APP_VERSION,
   EXTERNAL_LINKS,
   openExternalLink,
@@ -48,16 +47,28 @@ describe('About metadata and external links', () => {
     expect(resolveExternalLink('github', 'fr')).toBe(EXTERNAL_LINKS.github.fr)
   })
 
-  it('keeps the desktop capability scoped to the five exact URLs', () => {
-    const openerPermission = mainCapability.permissions.find(
-      permission => typeof permission === 'object' && permission.identifier === 'opener:allow-open-url',
-    )
+  it('grants only the two dashboard commands and native title bar gestures to the main WebView', () => {
+    expect(tauriConfig.app.windows).toHaveLength(1)
+    expect(tauriConfig.app.windows[0]).toMatchObject({ label: 'main', create: false, dragDropEnabled: false })
+    expect(tauriConfig.app.security.capabilities).toEqual([mainCapability.identifier])
+    expect(mainCapability.webviews).toEqual(['main'])
+    expect(mainCapability.local).toBe(true)
+    expect(mainCapability).not.toHaveProperty('windows')
+    expect(mainCapability).not.toHaveProperty('remote')
+    expect(mainCapability.permissions).toEqual([
+      'allow-get-dashboard-snapshot',
+      'allow-open-external-link',
+      'core:window:allow-start-dragging',
+      'core:window:allow-internal-toggle-maximize',
+    ])
+  })
 
-    const allowedUrls = openerPermission && typeof openerPermission !== 'string'
-      ? openerPermission.allow.map(({ url }) => url)
-      : []
-
-    expect(allowedUrls).toEqual(ALLOWED_EXTERNAL_URLS)
+  it('blocks embedded pages, form submissions and remote content', () => {
+    const directives = tauriConfig.app.security.csp.split('; ')
+    expect(directives).toEqual(expect.arrayContaining([
+      "default-src 'none'", "script-src 'self'", "base-uri 'none'", "form-action 'none'",
+      "frame-src 'none'", "object-src 'none'", 'connect-src ipc: http://ipc.localhost',
+    ]))
   })
 
   it('uses a safe browser fallback in the web preview', async () => {
@@ -73,6 +84,8 @@ describe('About metadata and external links', () => {
   it('rejects links outside the fixed allow list', async () => {
     mockedIsTauri.mockReturnValue(true)
 
+    await expect(openExternalLink('constructor' as ExternalLinkId, 'en')).rejects.toThrow('External link is not allowed')
+    await expect(openExternalLink('github', 'de' as 'fr')).rejects.toThrow('External link is not allowed')
     await expect(openExternalLink('unknown' as ExternalLinkId, 'en')).rejects.toThrow('External link is not allowed')
     expect(mockedInvoke).not.toHaveBeenCalled()
   })

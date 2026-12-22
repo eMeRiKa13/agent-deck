@@ -1,7 +1,5 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::UNIX_EPOCH,
@@ -106,6 +104,7 @@ fn load_sessions() -> Result<Vec<AgentSession>, String> {
             continue;
         }
         for entry in WalkDir::new(container)
+            .follow_root_links(false)
             .max_depth(8)
             .into_iter()
             .filter_map(Result::ok)
@@ -125,7 +124,12 @@ fn load_sessions() -> Result<Vec<AgentSession>, String> {
         if !root.exists() {
             continue;
         }
-        for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in WalkDir::new(root)
+            .follow_root_links(false)
+            .max_depth(16)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             let path = entry.path();
             if !entry.file_type().is_file()
                 || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
@@ -180,6 +184,8 @@ fn load_sessions() -> Result<Vec<AgentSession>, String> {
 fn parse_candidate_sessions(candidates: Vec<SessionCandidate>, limit: usize) -> Vec<AgentSession> {
     candidates
         .into_iter()
+        // Do not scan the entire archive if the newest transcripts are unreadable.
+        .take(limit.saturating_mul(4))
         .filter_map(|candidate| {
             cached_session(
                 &candidate.path,
@@ -198,7 +204,9 @@ fn cached_session(
     modified_ms: i64,
     metadata: Option<&DesktopSessionMetadata>,
 ) -> Result<AgentSession, String> {
-    let file_metadata = path.metadata().map_err(|error| error.to_string())?;
+    let file_metadata = crate::utils::regular_file(path)
+        .and_then(|file| file.metadata())
+        .map_err(|error| error.to_string())?;
     let file_len = file_metadata.len();
     let file_modified_ns = file_metadata
         .modified()
@@ -225,7 +233,10 @@ fn cached_session(
         return Ok(refresh_session_status(cached.parsed, modified_ms));
     }
 
-    let parsed = parse_session(path, modified_ms, metadata)?;
+    let mut parsed = parse_session(path, modified_ms, metadata)?;
+    if !parsed.session.fit_history() {
+        return Err("Métadonnées Claude trop volumineuses".into());
+    }
     let session = refresh_session_status(parsed.clone(), modified_ms);
     let mut cache = cache
         .lock()
@@ -265,6 +276,7 @@ fn load_desktop_session_metadata(root: &Path) -> HashMap<String, DesktopSessionM
         return HashMap::new();
     }
     WalkDir::new(root)
+        .follow_root_links(false)
         .max_depth(4)
         .into_iter()
         .filter_map(Result::ok)
@@ -277,7 +289,10 @@ fn load_desktop_session_metadata(root: &Path) -> HashMap<String, DesktopSessionM
                     .is_some_and(|name| name.starts_with("local_"))
         })
         .filter_map(|entry| {
-            let value: Value = serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            let value: Value = serde_json::from_slice(
+                &crate::utils::read_limited(entry.path(), 1024 * 1024).ok()?,
+            )
+            .ok()?;
             let cli_session_id = value["cliSessionId"].as_str()?.to_string();
             let session_id = value["sessionId"]
                 .as_str()
@@ -325,7 +340,10 @@ impl ClaudeUsage {
     }
 
     fn total(self) -> u64 {
-        self.input + self.output + self.cached_input + self.cache_write_input
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cached_input)
+            .saturating_add(self.cache_write_input)
     }
 }
 
@@ -368,7 +386,8 @@ fn parse_session(
     modified_ms: i64,
     metadata: Option<&DesktopSessionMetadata>,
 ) -> Result<ParsedSession, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
+    let tail = crate::utils::tail_lines(path, 16 * 1024 * 1024, 16_384)?;
+    let mut incomplete = tail.truncated;
     let mut ai_title = String::new();
     let mut custom_title = String::new();
     let mut first_user = String::new();
@@ -401,12 +420,13 @@ fn parse_session(
     let mut tool_positions: HashMap<String, (usize, usize)> = HashMap::new();
     let mut usages: HashMap<String, ClaudeUsage> = HashMap::new();
 
-    for (index, line) in BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .enumerate()
-    {
+    for (index, line) in tail.lines.into_iter().enumerate() {
+        if line.len() > 2 * 1024 * 1024 {
+            incomplete = true;
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            incomplete |= !line.trim().is_empty();
             continue;
         };
         let row_type = value["type"].as_str().unwrap_or_default();
@@ -589,7 +609,7 @@ fn parse_session(
         .filter(|item| item.status == Some(ActivityStatus::Error))
         .count() as u32;
     let total_turn_count = activity_groups.len() as u32;
-    let mut activity_truncated = false;
+    let mut activity_truncated = incomplete;
     if activity_groups.len() > 20 {
         activity_groups.drain(..activity_groups.len() - 20);
         activity_truncated = true;
@@ -598,12 +618,14 @@ fn parse_session(
         .values()
         .copied()
         .fold(ClaudeUsage::default(), |total, value| ClaudeUsage {
-            input: total.input + value.input,
-            output: total.output + value.output,
-            cached_input: total.cached_input + value.cached_input,
-            cache_write_input: total.cache_write_input + value.cache_write_input,
+            input: total.input.saturating_add(value.input),
+            output: total.output.saturating_add(value.output),
+            cached_input: total.cached_input.saturating_add(value.cached_input),
+            cache_write_input: total
+                .cache_write_input
+                .saturating_add(value.cache_write_input),
         });
-    let token_usage = (usage.total() > 0).then_some(TokenUsage {
+    let token_usage = (!incomplete && usage.total() > 0).then_some(TokenUsage {
         quality: TokenUsageQuality::Detailed,
         total: usage.total(),
         input: Some(usage.input),
@@ -659,9 +681,9 @@ fn parse_session(
             metrics: SessionMetrics {
                 turn_count: metadata
                     .and_then(|value| value.completed_turns)
-                    .or(Some(total_turn_count)),
-                tool_call_count: Some(tool_call_count),
-                tool_error_count: Some(tool_error_count),
+                    .or((!incomplete).then_some(total_turn_count)),
+                tool_call_count: (!incomplete).then_some(tool_call_count),
+                tool_error_count: (!incomplete).then_some(tool_error_count),
                 ..SessionMetrics::default()
             },
             provider_details: ProviderSessionDetails::Claude {
@@ -732,7 +754,7 @@ async fn load_credentials() -> Result<Credentials, QuotaError> {
     let file = home_dir()
         .map_err(|_| QuotaError::Access)?
         .join(".claude/.credentials.json");
-    let data = match std::fs::read(file) {
+    let data = match crate::utils::read_limited(&file, 256 * 1024) {
         Ok(data) => Zeroizing::new(data),
         #[cfg(target_os = "macos")]
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -952,6 +974,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn keeps_recent_messages_without_claiming_partial_totals() {
+        let path = crate::utils::test_dir().join(format!(
+            "agent-deck-claude-tail-{}-{}.jsonl",
+            std::process::id(),
+            crate::utils::now_ms()
+        ));
+        let mut input = "{}\n".repeat(16_384);
+        input.push_str(&json!({"type":"assistant", "message":{"content":"recent","usage":{"input_tokens":11}}}).to_string());
+        std::fs::write(&path, input).unwrap();
+        let session = parse_session(&path, 100, None).unwrap().session;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(session.summary.as_raw(), Some("recent"));
+        assert!(session.activity_truncated);
+        assert!(session.token_usage.is_none());
+        assert!(session.metrics.turn_count.is_none());
+    }
+
+    #[test]
     fn rejects_expired_or_empty_oauth_without_using_refresh_credentials() {
         let mut data = json!({"claudeAiOauth": {"accessToken": "synthetic", "expiresAt": 100,
             "refreshToken": "ignored", "rateLimitTier": "pro"}});
@@ -1062,7 +1102,7 @@ mod tests {
 
     #[test]
     fn skips_invalid_candidates_until_limit_is_reached() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::utils::test_dir().join(format!(
             "agent-deck-claude-candidates-{}-{}",
             std::process::id(),
             crate::utils::now_ms()
@@ -1102,7 +1142,7 @@ mod tests {
     fn invalidates_cached_session_when_transcript_grows() {
         use std::io::Write;
 
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::utils::test_dir().join(format!(
             "agent-deck-claude-cache-{}-{}",
             std::process::id(),
             crate::utils::now_ms()

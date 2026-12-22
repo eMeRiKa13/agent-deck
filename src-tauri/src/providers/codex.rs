@@ -1,7 +1,5 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader as StdBufReader},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, OnceLock},
@@ -9,10 +7,10 @@ use std::{
 };
 
 use chrono::DateTime;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader},
     process::Command,
     time::{timeout, Duration},
 };
@@ -96,15 +94,15 @@ static THREAD_NAME_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedThreadNames>>> =
 
 // Load the newest visible Codex threads from the most relevant local state database.
 fn load_sessions() -> Result<Vec<AgentSession>, String> {
-    let home = home_dir()?;
-    let db_path = find_codex_state_db(&home).ok_or("Aucun état local Codex trouvé")?;
+    sessions_at(&home_dir()?)
+}
+
+fn sessions_at(home: &Path) -> Result<Vec<AgentSession>, String> {
+    let db_path = find_codex_state_db(home).ok_or("Aucun état local Codex trouvé")?;
     let indexed_thread_names = cached_thread_names(&home.join(".codex/session_index.jsonl"));
 
-    let connection = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| format!("Base Codex illisible : {error}"))?;
+    let connection = Connection::open_with_flags(&db_path, crate::utils::READ_ONLY)
+        .map_err(|error| format!("Base Codex illisible : {error}"))?;
     connection.busy_timeout(Duration::from_millis(400)).ok();
 
     let mut statement = connection
@@ -112,14 +110,17 @@ fn load_sessions() -> Result<Vec<AgentSession>, String> {
             "SELECT id, COALESCE(rollout_path, ''),
                     COALESCE(created_at_ms, created_at * 1000, 0),
                     COALESCE(updated_at_ms, updated_at * 1000, 0),
-                    COALESCE(cwd, ''), COALESCE(title, ''),
-                    COALESCE(git_branch, ''), COALESCE(model, ''),
-                    COALESCE(tokens_used, 0), COALESCE(preview, ''),
-                    COALESCE(first_user_message, ''), COALESCE(reasoning_effort, ''),
-                    COALESCE(source, ''), agent_nickname, agent_role, agent_path,
-                    COALESCE(thread_source, '')
+                    substr(COALESCE(cwd, ''), 1, 4096), substr(COALESCE(title, ''), 1, 1024),
+                    substr(COALESCE(git_branch, ''), 1, 512), substr(COALESCE(model, ''), 1, 256),
+                    COALESCE(tokens_used, 0), substr(COALESCE(preview, ''), 1, 1024),
+                    substr(COALESCE(first_user_message, ''), 1, 1024),
+                    substr(COALESCE(reasoning_effort, ''), 1, 128),
+                    substr(COALESCE(source, ''), 1, 16384), substr(agent_nickname, 1, 256),
+                    substr(agent_role, 1, 256), substr(agent_path, 1, 4096),
+                    substr(COALESCE(thread_source, ''), 1, 128)
              FROM threads
              WHERE COALESCE(archived, 0) = 0
+               AND length(id) BETWEEN 1 AND 512 AND length(COALESCE(rollout_path, '')) <= 4096
                AND (COALESCE(title, '') <> '' OR COALESCE(first_user_message, '') <> '')
              ORDER BY COALESCE(updated_at_ms, updated_at * 1000, 0) DESC
              LIMIT 80",
@@ -168,7 +169,7 @@ fn load_sessions() -> Result<Vec<AgentSession>, String> {
                 .map(subagent_summary)
                 .collect();
             let indexed_title = indexed_thread_names.get(&row.id).map(String::as_str);
-            thread_to_session(row, subagents, indexed_title)
+            thread_to_session(home, row, subagents, indexed_title)
         })
         .collect()
 }
@@ -215,7 +216,7 @@ fn cached_thread_names(path: &Path) -> HashMap<String, String> {
 }
 
 fn file_fingerprint(path: &Path) -> Option<(u64, u128)> {
-    let metadata = path.metadata().ok()?;
+    let metadata = crate::utils::regular_file(path).ok()?.metadata().ok()?;
     let modified_ns = metadata
         .modified()
         .ok()
@@ -227,9 +228,9 @@ fn file_fingerprint(path: &Path) -> Option<(u64, u128)> {
 
 // Parse append-only name events and keep the newest valid timestamp for each thread.
 fn parse_thread_names(path: &Path) -> Result<HashMap<String, String>, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
+    let tail = tail_lines(path, 8 * 1024 * 1024, 32_768)?;
     let mut names = HashMap::<String, IndexedThreadName>::new();
-    for line in StdBufReader::new(file).lines().map_while(Result::ok) {
+    for line in tail.lines {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -321,21 +322,18 @@ fn find_codex_state_db(home: &Path) -> Option<PathBuf> {
 
 // Rank readable schemas first, then use latest thread activity and file modification as tie-breakers.
 fn codex_db_rank(path: &Path) -> (bool, i64, u128) {
-    let latest_thread_ms = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()
-    .and_then(|connection| {
-        connection
-            .query_row(
-                "SELECT MAX(COALESCE(updated_at_ms, updated_at * 1000, 0)) FROM threads",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .ok()
-            .flatten()
-    });
+    let latest_thread_ms = Connection::open_with_flags(path, crate::utils::READ_ONLY)
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT MAX(COALESCE(updated_at_ms, updated_at * 1000, 0)) FROM threads",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+        });
     let modified_ns = path
         .metadata()
         .and_then(|metadata| metadata.modified())
@@ -350,25 +348,38 @@ fn codex_db_rank(path: &Path) -> (bool, i64, u128) {
     )
 }
 
+// Only the documented history directories can supply activity. Never follow
+// arbitrary paths from the SQLite row, even when they name a JSONL file.
+fn rollout_allowed(home: &Path, path: &Path) -> bool {
+    path.is_absolute()
+        && path.extension().is_some_and(|ext| ext == "jsonl")
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        && [".codex/sessions", ".codex/archived_sessions"]
+            .iter()
+            .any(|root| path.starts_with(home.join(root)))
+}
+
 // Convert one database thread and its recent rollout events into the shared session model.
 fn thread_to_session(
+    home: &Path,
     row: ThreadRow,
     subagents: Vec<SubagentSummary>,
     indexed_title: Option<&str>,
 ) -> Result<AgentSession, String> {
     let path = PathBuf::from(&row.rollout_path);
-    let history = if path.exists() {
-        parse_history(&path, row.updated_at)?
-    } else {
-        CodexHistory {
+    let history = rollout_allowed(home, &path)
+        .then(|| parse_history(&path, row.updated_at).ok())
+        .flatten()
+        .unwrap_or_else(|| CodexHistory {
             activity_groups: Vec::new(),
-            activity_truncated: false,
+            activity_truncated: !row.rollout_path.is_empty(),
             token_usage: TokenUsage::total_only(row.token_count),
             context_window_tokens: None,
             last_turn_duration_ms: None,
             collaboration_mode: None,
-        }
-    };
+        });
     let summary_source = [&row.preview, &row.first_user_message, &row.title]
         .into_iter()
         .find(|value| !value.trim().is_empty())
@@ -510,7 +521,7 @@ fn parse_token_usage(info: &Value) -> Option<TokenUsage> {
 
 // Normalize the recent rollout stream into provider-agnostic activity groups.
 fn parse_history(path: &Path, fallback_ms: i64) -> Result<CodexHistory, String> {
-    let lines = tail_lines(path, 512 * 1024)
+    let tail = tail_lines(path, 512 * 1024, 8192)
         .map_err(|error| format!("Historique Codex illisible ({}): {error}", path.display()))?;
     let mut groups = Vec::new();
     let mut pending_tools: HashMap<String, String> = HashMap::new();
@@ -518,7 +529,7 @@ fn parse_history(path: &Path, fallback_ms: i64) -> Result<CodexHistory, String> 
     let mut context_window_tokens = None;
     let mut last_turn_duration_ms = None;
     let mut collaboration_mode = None;
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in tail.lines.iter().enumerate() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -660,9 +671,7 @@ fn parse_history(path: &Path, fallback_ms: i64) -> Result<CodexHistory, String> 
         }
     }
     groups.retain(|group| !group.items.is_empty());
-    let mut activity_truncated = path
-        .metadata()
-        .is_ok_and(|metadata| metadata.len() > 512 * 1024);
+    let mut activity_truncated = tail.truncated;
     if groups.len() > 20 {
         groups.drain(..groups.len() - 20);
         activity_truncated = true;
@@ -679,7 +688,7 @@ fn parse_history(path: &Path, fallback_ms: i64) -> Result<CodexHistory, String> 
 
 // Exchange the minimum RPC messages required to read the authenticated account and its limits.
 async fn load_quota(scope: &mut Scope) -> Result<ProviderQuota, QuotaError> {
-    let binary = find_codex_binary();
+    let binary = find_codex_binary().ok_or(QuotaError::Invalid)?;
     let mut child = Command::new(&binary)
         .arg("app-server")
         .arg("--stdio")
@@ -692,7 +701,7 @@ async fn load_quota(scope: &mut Scope) -> Result<ProviderQuota, QuotaError> {
 
     let mut stdin = child.stdin.take().ok_or(QuotaError::Temporary)?;
     let stdout = child.stdout.take().ok_or(QuotaError::Temporary)?;
-    let mut lines = TokioBufReader::new(stdout).lines();
+    let mut lines = TokioBufReader::new(stdout.take(2 * 1024 * 1024 + 1)).lines();
 
     async fn send(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<(), QuotaError> {
         stdin
@@ -715,7 +724,11 @@ async fn load_quota(scope: &mut Scope) -> Result<ProviderQuota, QuotaError> {
         let mut initialized = false;
         let mut account: Option<Value> = None;
         let mut rate_limits = None;
+        let mut remaining = 2 * 1024 * 1024usize;
         while let Some(line) = lines.next_line().await.map_err(|_| QuotaError::Temporary)? {
+            remaining = remaining
+                .checked_sub(line.len() + 1)
+                .ok_or(QuotaError::Invalid)?;
             let mut value: Value = serde_json::from_str(&line).map_err(|_| QuotaError::Invalid)?;
             if value["id"] == 0 && !initialized {
                 if value.get("error").is_some() {
@@ -797,33 +810,33 @@ fn complete_quota_exchange(
     ))
 }
 
-// Locate the bundled desktop binary first while keeping CODEX_PATH available for development.
-fn find_codex_binary() -> PathBuf {
-    std::env::var_os("CODEX_PATH")
+// Production never resolves an executable from the process PATH or a relative path.
+fn find_codex_binary() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(binary) = std::env::var_os("CODEX_PATH")
         .map(PathBuf::from)
-        .filter(|path| path.exists())
-        .or_else(|| {
-            let mut roots = vec![PathBuf::from("/Applications")];
-            if let Ok(home) = home_dir() {
-                roots.push(home.join("Applications"));
-            }
-            roots.iter().find_map(|root| bundled_codex_binary(root))
-        })
-        .unwrap_or_else(|| PathBuf::from("codex"))
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        return Some(binary);
+    }
+    bundled_codex_binary(Path::new("/Applications"))
+        .or_else(|| bundled_codex_binary(&home_dir().ok()?.join("Applications")))
 }
 
-// Prefer the current self-contained bundle over a PATH-dependent CLI installation.
 fn bundled_codex_binary(applications: &Path) -> Option<PathBuf> {
     ["ChatGPT.app", "Codex.app"].into_iter().find_map(|app| {
         let resources = applications.join(app).join("Contents/Resources");
+        if resources.canonicalize().ok()? != resources {
+            return None;
+        }
         [
             "codex-cli/bin/codex",
             "codex-cli/CodexCLI.app/Contents/MacOS/codex",
             "codex",
         ]
         .into_iter()
-        .map(|relative| resources.join(relative))
-        .find(|path| path.is_file())
+        .filter_map(|relative| resources.join(relative).canonicalize().ok())
+        .find(|path| path.starts_with(&resources) && path.is_file())
     })
 }
 
@@ -982,7 +995,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .expect("clock after Unix epoch")
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
+            let path = crate::utils::test_dir().join(format!(
                 "agent-deck-codex-{name}-{}-{unique}",
                 std::process::id()
             ));
@@ -1026,6 +1039,63 @@ mod tests {
     impl Drop for TemporaryHome {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn reads_only_confined_rollouts_and_keeps_other_headers_in_read_only_mode() {
+        let home = TemporaryHome::new("confined");
+        let path = home.path().join(".codex/state_5.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE threads (
+            id TEXT, rollout_path TEXT, created_at_ms INTEGER, created_at INTEGER, updated_at_ms INTEGER,
+            updated_at INTEGER, cwd TEXT, title TEXT, git_branch TEXT, model TEXT, tokens_used INTEGER,
+            preview TEXT, first_user_message TEXT, reasoning_effort TEXT, source TEXT,
+            agent_nickname TEXT, agent_role TEXT, agent_path TEXT, thread_source TEXT, archived INTEGER
+        );").unwrap();
+        std::fs::create_dir(home.path().join(".codex/sessions")).unwrap();
+        for (id, name) in [
+            ("local", ".codex/sessions/sample.jsonl"),
+            ("outside", "other.jsonl"),
+        ] {
+            let file = home.path().join(name);
+            std::fs::write(
+                &file,
+                json!({"type":"event_msg","payload":{"type":"user_message","message":id}})
+                    .to_string(),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO threads (id,title,rollout_path) VALUES (?1,?1,?2)",
+                rusqlite::params![id, file.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let sessions = sessions_at(home.path()).unwrap();
+        assert_eq!(sessions.len(), 2);
+        let local = sessions.iter().find(|s| s.id == "codex:local").unwrap();
+        assert_eq!(local.activity_groups.len(), 1);
+        let outside = sessions.iter().find(|s| s.id == "codex:outside").unwrap();
+        assert!(outside.activity_groups.is_empty() && outside.activity_truncated);
+        let reader = Connection::open_with_flags(path, crate::utils::READ_ONLY).unwrap();
+        assert!(reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+    }
+
+    #[test]
+    fn confines_rollouts_to_session_directories() {
+        let root = TemporaryHome::new("paths");
+        let allowed = |name: &str| rollout_allowed(root.path(), &root.path().join(name));
+        assert!(allowed(".codex/sessions/2030/01/01/example.jsonl"));
+        assert!(allowed(".codex/archived_sessions/example.jsonl"));
+        for path in [
+            ".codex/sessions/../other.jsonl",
+            ".codex/sessions-other/test.jsonl",
+            ".codex/sessions/test.txt",
+            ".codex/session_index.jsonl",
+            "unrelated.jsonl",
+        ] {
+            assert!(!allowed(path));
         }
     }
 
@@ -1385,7 +1455,7 @@ mod tests {
     }
     #[test]
     fn discovers_current_and_legacy_desktop_bundles() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::utils::test_dir().join(format!(
             "agent-deck-codex-bundle-{}-{}",
             std::process::id(),
             crate::utils::now_ms()

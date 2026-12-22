@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     domain::{
-        AgentSession, DashboardSnapshot, ProviderDefinition, ProviderId, ProviderQuota, UiText,
+        fits_json, AgentSession, DashboardSnapshot, ProviderDefinition, ProviderId, ProviderQuota,
+        UiText,
     },
     utils::now_ms,
 };
@@ -60,11 +61,22 @@ pub async fn dashboard_snapshot(include_quotas: bool) -> DashboardSnapshot {
     static CODEX_HISTORY: History = History::new();
     static CLAUDE_HISTORY: History = History::new();
     static CURSOR_HISTORY: History = History::new();
-    for (identity, snapshot, history) in [
+    for (identity, mut snapshot, history) in [
         (CODEX, codex, &CODEX_HISTORY),
         (CLAUDE, claude, &CLAUDE_HISTORY),
         (CURSOR, cursor, &CURSOR_HISTORY),
     ] {
+        let original = snapshot.sessions.len();
+        snapshot.sessions.retain_mut(AgentSession::fit_history);
+        snapshot.warning |= snapshot.sessions.len() != original;
+        if snapshot
+            .quota
+            .as_ref()
+            .is_some_and(|quota| !fits_json(quota, 64 * 1024))
+        {
+            snapshot.quota = None;
+            snapshot.quota_error = Some(QuotaError::Invalid);
+        }
         providers.push(snapshot.definition(identity, history, refreshed_at_ms));
         sessions.extend(snapshot.sessions);
         quotas.extend(snapshot.quota);

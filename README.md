@@ -54,6 +54,36 @@ errors are discarded before logging or serialization.
 
 > These local formats are implementation details rather than stable public APIs. Updates to Codex, Claude, or Grok Build may require adapter changes.
 
+### Local access and display limits
+
+The main WebView can request the dashboard, select an About link by name and
+locale, drag the title bar and toggle maximization. Rust resolves the external
+URL. The WebView only navigates to the dashboard document and cannot create
+new windows. Conversation markup, links and code are displayed as text.
+
+On macOS, the file readers reject symbolic links. Keep provider data in its
+standard locations. Codex activity must come from JSONL files under
+`~/.codex/sessions` or `~/.codex/archived_sessions`. If a rollout is missing or
+unreadable, the dashboard can still show the thread header. Release builds
+look for the Codex executable inside ChatGPT.app or Codex.app in `/Applications`
+or `~/Applications`. Only debug builds accept an absolute `CODEX_PATH` override.
+
+Each provider returns at most ten sessions. For unusually large conversations
+the dashboard prioritizes recent activity and labels partial history.
+
+| Source | Maximum history read per conversation |
+| --- | --- |
+| Codex | Most recent 512 KiB and 8,192 records |
+| Claude | Most recent 16 MiB and 16,384 records |
+| Grok Build | Up to 16 MiB across the latest 2,048 stored bubbles |
+
+Claude records and Grok Build bubbles over 2 MiB are skipped. When the input is
+incomplete, totals that would require the missing records are omitted.
+The interface receives up to 20 turns and 128 events per session. Encoded
+limits are 120 KiB per session, 64 KiB per provider's quota and 4 MiB for
+the entire dashboard. Oversized activity is trimmed first. If the remaining
+session metadata alone exceeds the limit, that session is omitted.
+
 ### Network access
 
 Agent Deck has no dedicated cloud service and does not upload conversations to
@@ -68,7 +98,8 @@ to retrieve account and quota information:
 | Grok Build | `https://cursor.com/api/usage-summary` | Read plan usage using the existing local session. |
 
 Direct quota requests use HTTPS, reject redirects and time out after 15 seconds
-per request. Agent Deck sends no conversation content in these requests.
+per request. Each response and the local Codex quota exchange are limited
+to 2 MiB. Agent Deck sends no conversation content in these requests.
 The About panel can open allow-listed GitHub, Enchanter, and Corsair pages after
 you select their links. The Vue frontend cannot initiate arbitrary external
 connections.

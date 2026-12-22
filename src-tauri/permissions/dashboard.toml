@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-get-dashboard-snapshot"
+description = "Read the local dashboard with optional usage measurements."
+commands.allow = ["get_dashboard_snapshot"]
+
+[[permission]]
+identifier = "allow-open-external-link"
+description = "Open a localized About link selected by its fixed identifier."
+commands.allow = ["open_external_link"]

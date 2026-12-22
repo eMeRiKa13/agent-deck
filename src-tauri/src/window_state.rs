@@ -540,26 +540,41 @@ fn save_window_placement<R: Runtime>(app: &AppHandle<R>, placement: &WindowPlace
     let Ok(json) = serde_json::to_vec_pretty(placement) else {
         return;
     };
-    let temporary_path = path.with_extension("json.tmp");
-
-    if fs::create_dir_all(parent).is_ok()
-        && fs::write(&temporary_path, json).is_ok()
-        && fs::rename(&temporary_path, path).is_err()
-    {
-        let _ = fs::remove_file(temporary_path);
+    if fs::create_dir_all(parent).is_ok() {
+        let _ = replace_placement(&path, &json);
     }
+}
+
+fn replace_placement(path: &std::path::Path, json: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW_ANY);
+    }
+    let mut file = options.open(&temporary)?;
+    let result = file
+        .write_all(json)
+        .and_then(|_| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn load_saved_window_state<R: Runtime>(app: &AppHandle<R>) -> Option<SavedWindowState> {
     let placement_path = state_path(app, PLACEMENT_STATE_FILENAME).ok()?;
-    if let Ok(bytes) = fs::read(placement_path) {
+    if let Ok(bytes) = crate::utils::read_limited(&placement_path, 64 * 1024) {
         if let Some(placement) = decode_window_placement(&bytes) {
             return Some(SavedWindowState::Placement(placement));
         }
     }
 
     let legacy_path = state_path(app, LEGACY_STATE_FILENAME).ok()?;
-    let bytes = fs::read(legacy_path).ok()?;
+    let bytes = crate::utils::read_limited(&legacy_path, 64 * 1024).ok()?;
     decode_legacy_window_state(&bytes).map(SavedWindowState::Legacy)
 }
 
@@ -613,6 +628,20 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn placement_writes_never_overwrite_an_existing_temporary_file() {
+        let path = crate::utils::test_dir()
+            .join(format!("agent-deck-{}-placement.json", std::process::id()));
+        let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::File::create_new(&temporary).unwrap();
+        assert!(replace_placement(&path, b"new").is_err());
+        assert_eq!(fs::metadata(&temporary).unwrap().len(), 0);
+        fs::remove_file(temporary).unwrap();
+        replace_placement(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

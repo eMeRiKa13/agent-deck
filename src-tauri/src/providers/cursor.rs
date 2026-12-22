@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::Path};
 
 use super::quota;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use rusqlite::{types::ValueRef, Connection};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -67,11 +67,8 @@ fn db_path() -> Result<std::path::PathBuf, String> {
 }
 
 fn open_db(path: &Path) -> Result<Connection, String> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| format!("Base Cursor illisible : {error}"))?;
+    let connection = Connection::open_with_flags(path, crate::utils::READ_ONLY)
+        .map_err(|error| format!("Base Cursor illisible : {error}"))?;
     connection
         .busy_timeout(std::time::Duration::from_millis(500))
         .ok();
@@ -86,7 +83,7 @@ struct HeaderRow {
     value: String,
 }
 
-// Read recent Composer headers and attach their complete local usage history.
+// Read recent Composer headers and attach bounded local usage history.
 fn load_sessions() -> Result<(Vec<AgentSession>, Option<String>), String> {
     let path = db_path()?;
     if !path.exists() {
@@ -95,10 +92,13 @@ fn load_sessions() -> Result<(Vec<AgentSession>, Option<String>), String> {
     let connection = open_db(&path)?;
     let mut statement = connection
         .prepare(
-            "SELECT composerId, COALESCE(workspaceId, ''), COALESCE(createdAt, 0),
-                    COALESCE(lastUpdatedAt, createdAt, 0), COALESCE(value, '{}')
+            "SELECT composerId, substr(COALESCE(workspaceId, ''), 1, 4096), COALESCE(createdAt, 0),
+                    COALESCE(lastUpdatedAt, createdAt, 0),
+                    CASE WHEN length(CAST(value AS BLOB)) <= 2097152 THEN value
+                         WHEN value IS NULL THEN '{}' END
              FROM composerHeaders
              WHERE COALESCE(isArchived, 0) = 0 AND COALESCE(isSubagent, 0) = 0
+               AND length(composerId) BETWEEN 1 AND 512
              ORDER BY COALESCE(lastUpdatedAt, createdAt, 0) DESC
              LIMIT 10",
         )
@@ -234,9 +234,9 @@ fn header_to_session(
             updated_at_ms: normalize_epoch_ms(row.updated_at),
             token_usage: history.token_usage,
             metrics: SessionMetrics {
-                turn_count: Some(history.turn_count),
-                tool_call_count: Some(history.tool_call_count),
-                tool_error_count: Some(history.tool_error_count),
+                turn_count: (!history.incomplete).then_some(history.turn_count),
+                tool_call_count: (!history.incomplete).then_some(history.tool_call_count),
+                tool_error_count: (!history.incomplete).then_some(history.tool_error_count),
                 context_usage_percent: header["contextUsagePercent"].as_f64(),
                 last_turn_duration_ms: history.last_turn_duration_ms,
                 thinking_duration_ms: history.thinking_duration_ms,
@@ -273,6 +273,7 @@ struct CursorHistory {
     latest_assistant: Option<String>,
     last_type: Option<i64>,
     turn_count: u32,
+    incomplete: bool,
     tool_call_count: u32,
     tool_error_count: u32,
     last_turn_duration_ms: Option<u64>,
@@ -327,51 +328,52 @@ fn cursor_tool_status(value: Option<&str>) -> Option<ActivityStatus> {
 
 // Normalize fragmented Cursor bubbles into recent user turns and provider-aware activity.
 fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHistory, String> {
+    const MAX_ROWS: usize = 2048;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    // Fetch newest first. Project oversized values as NULL before copying them out of SQLite.
     let mut statement = connection
         .prepare(
-            "SELECT value FROM cursorDiskKV
-         WHERE key >= ?1 AND key < ?2
-         ORDER BY rowid ASC",
+            "SELECT CASE WHEN length(CAST(value AS BLOB)) <= 2097152 THEN value END
+         FROM cursorDiskKV WHERE key >= ?1 AND key < ?2
+         ORDER BY rowid DESC LIMIT ?3",
         )
-        .map_err(|error| format!("Bulles Cursor indisponibles : {error}"))?;
-    let key_prefix = format!("bubbleId:{composer_id}:");
-    let key_upper_bound = format!("bubbleId:{composer_id};");
-    let values = statement
-        .query_map([key_prefix, key_upper_bound], |row| {
-            let value = row.get_ref(0)?;
-            match value {
-                ValueRef::Text(value) | ValueRef::Blob(value) => Ok(value.to_vec()),
-                _ => Err(rusqlite::Error::InvalidColumnType(
-                    0,
-                    "value".to_string(),
-                    value.data_type(),
-                )),
-            }
-        })
-        .map_err(|error| format!("Requête de bulles Cursor impossible : {error}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Bulle Cursor illisible : {error}"))?;
-
+        .map_err(|_| "Bulles Cursor indisponibles")?;
+    let mut rows = statement
+        .query(rusqlite::params![
+            format!("bubbleId:{composer_id}:"),
+            format!("bubbleId:{composer_id};"),
+            MAX_ROWS as i64 + 1
+        ])
+        .map_err(|_| "Requête de bulles Cursor impossible")?;
+    let mut remaining = MAX_BYTES;
     let mut skipped_bubbles = 0;
-    let mut parsed = values
-        .into_iter()
-        .filter_map(|value| {
-            let text = match String::from_utf8(value) {
-                Ok(value) => value,
-                Err(_) => {
-                    skipped_bubbles += 1;
-                    return None;
-                }
-            };
-            match serde_json::from_str::<Value>(&text) {
-                Ok(value) => Some(value),
-                Err(_) => {
-                    skipped_bubbles += 1;
-                    None
-                }
+    let mut parsed = Vec::new();
+    let mut incomplete = false;
+    while let Some(row) = rows.next().map_err(|_| "Bulle Cursor illisible")? {
+        if parsed.len() + skipped_bubbles == MAX_ROWS {
+            incomplete = true;
+            break;
+        }
+        let bytes = match row.get_ref(0) {
+            Ok(ValueRef::Text(value) | ValueRef::Blob(value)) => value,
+            _ => {
+                skipped_bubbles += 1;
+                continue;
             }
-        })
-        .collect::<Vec<_>>();
+        };
+        if bytes.len() > remaining {
+            incomplete = true;
+            break;
+        }
+        remaining -= bytes.len();
+        match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) => parsed.push(value),
+            Err(_) => skipped_bubbles += 1,
+        }
+    }
+    incomplete |= skipped_bubbles != 0;
+    // Preserve insertion order on equal timestamps before the stable sort.
+    parsed.reverse();
     parsed.sort_by_key(|value| value["createdAt"].as_i64().unwrap_or_default());
     let input_tokens = parsed
         .iter()
@@ -380,7 +382,7 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
                 .as_u64()
                 .unwrap_or_default()
         })
-        .sum::<u64>();
+        .fold(0u64, u64::saturating_add);
     let output_tokens = parsed
         .iter()
         .map(|value| {
@@ -388,10 +390,11 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
                 .as_u64()
                 .unwrap_or_default()
         })
-        .sum::<u64>();
-    let token_usage = (input_tokens + output_tokens > 0).then_some(TokenUsage {
+        .fold(0u64, u64::saturating_add);
+    let total = input_tokens.saturating_add(output_tokens);
+    let token_usage = (!incomplete && total > 0).then_some(TokenUsage {
         quality: TokenUsageQuality::Detailed,
-        total: input_tokens + output_tokens,
+        total,
         input: Some(input_tokens),
         output: Some(output_tokens),
         cached_input: None,
@@ -512,12 +515,13 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
         .flat_map(|group| &group.items)
         .filter(|item| item.status == Some(ActivityStatus::Error))
         .count() as u32;
-    let mut activity_truncated = false;
+    let mut activity_truncated = incomplete;
     if groups.len() > 20 {
         groups.drain(..groups.len() - 20);
         activity_truncated = true;
     }
     Ok(CursorHistory {
+        incomplete,
         activity_groups: groups,
         activity_truncated,
         token_usage,
@@ -785,6 +789,28 @@ fn format_membership(value: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounds_bubble_history_without_losing_the_latest_turn_or_fabricating_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE cursorDiskKV (key TEXT, value BLOB);
+            WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<2050)
+            INSERT INTO cursorDiskKV SELECT 'bubbleId:test:' || x, '{}' FROM seq;
+            INSERT INTO cursorDiskKV VALUES ('bubbleId:test:large', zeroblob(2097153));",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO cursorDiskKV VALUES ('bubbleId:test:last', ?1)",
+            [json!({"type":2,"text":"recent","tokenCount":{"inputTokens":3}}).to_string()],
+        )
+        .unwrap();
+        let history = load_bubbles(&db, "test").unwrap();
+        assert!(history.activity_truncated && history.incomplete);
+        assert_eq!(history.skipped_bubbles, 1);
+        assert_eq!(history.latest_assistant.as_deref(), Some("recent"));
+        assert!(history.token_usage.is_none());
+    }
 
     #[test]
     fn local_plan_requires_a_session_and_no_access_denial() {

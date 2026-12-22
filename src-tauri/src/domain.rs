@@ -317,6 +317,60 @@ pub struct DashboardSnapshot {
     pub refreshed_at_ms: i64,
 }
 
+// Measure encoded JSON, including escaped characters, without creating an extra
+// copy of any conversation. Stop serialization as soon as the budget is spent.
+pub fn fits_json(value: &impl Serialize, limit: usize) -> bool {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(data.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(limit), value).is_ok()
+}
+
+impl AgentSession {
+    // Limit individual sessions before caching and IPC. Keep the most recent
+    // events even when one turn accounts for the entire history.
+    pub fn fit_history(&mut self) -> bool {
+        const MAX_SESSION: usize = 120 * 1024;
+        let mut left = 128usize;
+        for group in self.activity_groups.iter_mut().rev() {
+            if group.items.len() > left {
+                group.items.drain(..group.items.len() - left);
+                self.activity_truncated = true;
+            }
+            left -= group.items.len();
+        }
+        self.activity_groups.retain(|group| !group.items.is_empty());
+        while !fits_json(self, MAX_SESSION) {
+            self.activity_truncated = true;
+            let count = self.activity_groups.len();
+            match count {
+                0 => return false,
+                1 => {
+                    let items = &mut self.activity_groups[0].items;
+                    items.drain(..items.len().div_ceil(2));
+                    if items.is_empty() {
+                        self.activity_groups.clear();
+                    }
+                }
+                _ => {
+                    self.activity_groups.drain(..count / 2);
+                }
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,9 +402,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn serializes_the_complete_dashboard_contract() {
-        let snapshot = DashboardSnapshot {
+    fn dashboard_fixture() -> DashboardSnapshot {
+        DashboardSnapshot {
             providers: vec![ProviderDefinition {
                 id: ProviderId::Codex,
                 name: "Codex",
@@ -417,8 +470,35 @@ mod tests {
                 reset_offers: Vec::new(),
             }],
             refreshed_at_ms: 2_500,
-        };
+        }
+    }
 
+    #[test]
+    fn budgets_count_escaped_bytes_and_keep_the_newest_activity() {
+        let mut session = dashboard_fixture().sessions.remove(0);
+        let item = session.activity_groups[0].items[0].clone();
+        let items = &mut session.activity_groups[0].items;
+        *items = vec![item; 129];
+        items.last_mut().unwrap().id = "latest".into();
+        assert!(session.fit_history());
+        assert!(session.activity_truncated);
+        assert_eq!(session.activity_groups[0].items.len(), 128);
+        for item in &mut session.activity_groups[0].items {
+            item.body = UiText::from("\n".repeat(900));
+        }
+        assert!(session.fit_history());
+        assert!(serde_json::to_vec(&session).unwrap().len() <= 120 * 1024);
+        assert_eq!(
+            session.activity_groups[0].items.last().unwrap().id,
+            "latest"
+        );
+        session.branch = "x".repeat(121 * 1024);
+        assert!(!session.fit_history());
+    }
+
+    #[test]
+    fn serializes_the_complete_dashboard_contract() {
+        let snapshot = dashboard_fixture();
         let serialized =
             serde_json::to_value(snapshot).expect("dashboard snapshot should serialize");
 

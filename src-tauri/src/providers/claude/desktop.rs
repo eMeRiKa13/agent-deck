@@ -5,7 +5,7 @@ use std::{path::Path, time::Duration};
 use crate::providers::quota::{self, QuotaError, Scope};
 use crate::providers::safe_storage::{self, DesktopApp};
 use reqwest::header::{HeaderValue, COOKIE};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -79,11 +79,8 @@ fn desktop_store(root: &Path) -> Result<Option<CookieStore>, QuotaError> {
 }
 
 fn read_cookie_store_at(path: &Path) -> Result<CookieStore, String> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|_| "Cookies Claude Desktop illisibles")?;
+    let connection = Connection::open_with_flags(path, crate::utils::READ_ONLY)
+        .map_err(|_| "Cookies Claude Desktop illisibles")?;
     connection.busy_timeout(Duration::from_millis(500)).ok();
     let version = connection
         .query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
@@ -281,7 +278,7 @@ mod tests {
 
     #[test]
     fn oauth_only_when_both_desktop_stores_are_absent() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::utils::test_dir().join(format!(
             "agent-deck-claude-test-{}-{}",
             std::process::id(),
             now_ms()
@@ -337,7 +334,7 @@ mod tests {
 
     #[test]
     fn cookie_reader_rejects_expired_sessions_and_ignores_other_hosts() {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::utils::test_dir().join(format!(
             "agent-deck-claude-cookies-{}-{}.sqlite",
             std::process::id(),
             now_ms()
