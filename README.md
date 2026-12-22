@@ -108,13 +108,13 @@ Agent Deck does not provide an official downloadable binary. Build and run it
 from source. The current release is tested on Apple Silicon; Intel Macs and
 other operating systems are not verified.
 
-You need macOS, Node.js 22 or later, pnpm 10.33, a stable Rust toolchain, and at
+You need macOS, Node.js 22.12 or later, pnpm 10.34.10, a stable Rust toolchain, and at
 least one supported app that has already been used on the Mac.
 
 ```bash
 git clone https://github.com/eMeRiKa13/agent-deck.git
 cd agent-deck
-pnpm install
+pnpm install --frozen-lockfile
 pnpm dev:desktop
 ```
 
