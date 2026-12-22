@@ -20,11 +20,14 @@ use tokio::{
 use crate::{
     domain::{
         ActivityGroup, ActivityItem, ActivityKind, ActivityStatus, AgentSession, ProviderId,
-        ProviderQuota, ProviderSessionDetails, ProviderSnapshot, QuotaWindow, ResetOffer,
-        SessionMetrics, SessionStatus, SubagentSummary, TokenUsage, TokenUsageQuality, UiText,
-        UsageCost,
+        ProviderQuota, ProviderSessionDetails, QuotaWindow, ResetOffer, SessionMetrics,
+        SessionStatus, SubagentSummary, TokenUsage, TokenUsageQuality, UiText, UsageCost,
     },
-    providers::partial_snapshot,
+    providers::{
+        partial_snapshot,
+        quota::{QuotaError, Scope},
+        ProviderSnapshot,
+    },
     utils::{
         clamp_percent, event_timestamp_ms, home_dir, normalize_epoch_ms, project_name,
         reset_at_ms_from_epoch, tail_lines, truncate,
@@ -32,17 +35,18 @@ use crate::{
 };
 
 // Load local history off the async runtime and treat app-server quota access as optional data.
-pub async fn load(include_quotas: bool) -> Result<ProviderSnapshot, String> {
+pub(super) async fn load(include_quotas: bool) -> ProviderSnapshot {
     let sessions = match tokio::task::spawn_blocking(load_sessions).await {
         Ok(result) => result,
         Err(error) => Err(format!("Lecture Codex interrompue : {error}")),
     };
+    let mut scope = Scope::default();
     let quota = if include_quotas {
-        Some(load_quota().await)
+        Some(load_quota(&mut scope).await)
     } else {
         None
     };
-    partial_snapshot(sessions, quota)
+    partial_snapshot(sessions, quota, scope)
 }
 
 #[derive(Clone, Debug)]
@@ -297,13 +301,10 @@ fn subagent_summary(row: &ThreadRow) -> SubagentSummary {
                     .map(str::to_string)
             })
             .unwrap_or_else(|| "Sous-agent".to_string()),
-        path: row.agent_path.clone(),
         role: row.agent_role.clone(),
         model: non_empty(&row.model),
         reasoning_effort: non_empty(&row.reasoning_effort),
         status: status_from_updated_at(row.updated_at),
-        updated_at_ms: normalize_epoch_ms(row.updated_at),
-        token_usage: TokenUsage::total_only(row.token_count),
     }
 }
 
@@ -677,7 +678,7 @@ fn parse_history(path: &Path, fallback_ms: i64) -> Result<CodexHistory, String> 
 }
 
 // Exchange the minimum RPC messages required to read the authenticated account and its limits.
-async fn load_quota() -> Result<ProviderQuota, String> {
+async fn load_quota(scope: &mut Scope) -> Result<ProviderQuota, QuotaError> {
     let binary = find_codex_binary();
     let mut child = Command::new(&binary)
         .arg("app-server")
@@ -687,20 +688,17 @@ async fn load_quota() -> Result<ProviderQuota, String> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("Impossible de lancer codex app-server : {error}"))?;
+        .map_err(|_| QuotaError::Temporary)?;
 
-    let mut stdin = child.stdin.take().ok_or("Entrée app-server indisponible")?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("Sortie app-server indisponible")?;
+    let mut stdin = child.stdin.take().ok_or(QuotaError::Temporary)?;
+    let stdout = child.stdout.take().ok_or(QuotaError::Temporary)?;
     let mut lines = TokioBufReader::new(stdout).lines();
 
-    async fn send(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<(), String> {
+    async fn send(stdin: &mut tokio::process::ChildStdin, value: Value) -> Result<(), QuotaError> {
         stdin
             .write_all(format!("{value}\n").as_bytes())
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|_| QuotaError::Temporary)
     }
 
     let exchange = async {
@@ -716,12 +714,12 @@ async fn load_quota() -> Result<ProviderQuota, String> {
 
         let mut initialized = false;
         let mut account: Option<Value> = None;
-        let mut rate_limits: Option<Value> = None;
-        while let Some(line) = lines.next_line().await.map_err(|error| error.to_string())? {
-            let value: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        let mut rate_limits = None;
+        while let Some(line) = lines.next_line().await.map_err(|_| QuotaError::Temporary)? {
+            let mut value: Value = serde_json::from_str(&line).map_err(|_| QuotaError::Invalid)?;
             if value["id"] == 0 && !initialized {
                 if value.get("error").is_some() {
-                    return Err("Initialisation codex app-server refusée".to_string());
+                    return Err(QuotaError::Access);
                 }
                 initialized = true;
                 send(&mut stdin, json!({"method": "initialized", "params": {}})).await?;
@@ -735,49 +733,68 @@ async fn load_quota() -> Result<ProviderQuota, String> {
                     json!({"method": "account/rateLimits/read", "id": 2, "params": {}}),
                 )
                 .await?;
-            } else if value["id"] == 1 {
-                if let Some(error) = value.get("error") {
-                    return Err(format!(
-                        "Compte Codex indisponible : {}",
-                        error["message"].as_str().unwrap_or("erreur RPC")
-                    ));
-                }
-                account = value.get("result").cloned();
-            } else if value["id"] == 2 {
-                if let Some(error) = value.get("error") {
-                    return Err(format!(
-                        "Quotas Codex indisponibles : {}",
-                        error["message"].as_str().unwrap_or("erreur RPC")
-                    ));
-                }
-                rate_limits = value.get("result").cloned();
+            } else if initialized && value["id"] == 1 {
+                let mut result = rpc_result(&mut value)?;
+                bind_account(&result, scope)?;
+                // Discard all other account fields before waiting for rate limits.
+                let plan = result["account"].get_mut("planType").map(Value::take);
+                account = Some(json!({"account": {"planType": plan}}));
+            } else if initialized && value["id"] == 2 {
+                // An out-of-order temporary error still needs the account reply.
+                rate_limits = Some(rpc_result(&mut value));
             }
             if account.is_some() && rate_limits.is_some() {
                 break;
             }
         }
-        complete_quota_exchange(account, rate_limits)
+        complete_quota_exchange(account, rate_limits.transpose()?)
     };
 
-    let result = timeout(Duration::from_secs(12), exchange)
-        .await
-        .map_err(|_| "Délai dépassé pour codex app-server".to_string())??;
+    let result = timeout(Duration::from_secs(12), exchange).await;
     child.kill().await.ok();
-    parse_quota(&result.0, &result.1)
+    let (account, limits) = result.map_err(|_| QuotaError::Temporary)??;
+    parse_quota(&account, &limits).map_err(|_| QuotaError::Invalid)
 }
 
-// Turn premature app-server EOF into an explicit provider warning instead of empty quota data.
+fn rpc_result(value: &mut Value) -> Result<Value, QuotaError> {
+    if let Some(error) = value.get("error") {
+        // Never propagate provider messages or classify free-form text as retryable.
+        return Err(match error["code"].as_i64() {
+            Some(401 | 403) => QuotaError::Access,
+            Some(408 | 429 | 500..=599) => QuotaError::Temporary,
+            _ => QuotaError::Invalid,
+        });
+    }
+    value
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or(QuotaError::Invalid)
+}
+
+fn bind_account(result: &Value, scope: &mut Scope) -> Result<(), QuotaError> {
+    let account = result.get("account").ok_or(QuotaError::Invalid)?;
+    if account.is_null() {
+        return Err(QuotaError::Access);
+    }
+    if !account.is_object() {
+        return Err(QuotaError::Invalid);
+    }
+    let id = account["accountId"].as_str().filter(|s| !s.is_empty());
+    let email = account["email"].as_str().filter(|s| !s.is_empty());
+    if id.is_some() || email.is_some() {
+        scope.bind((id, email, account["planType"].as_str()));
+    }
+    Ok(())
+}
+
 fn complete_quota_exchange(
     account: Option<Value>,
     rate_limits: Option<Value>,
-) -> Result<(Value, Value), String> {
-    let account = account.ok_or_else(|| {
-        "codex app-server a fermé la connexion avant la réponse du compte".to_string()
-    })?;
-    let rate_limits = rate_limits.ok_or_else(|| {
-        "codex app-server a fermé la connexion avant la réponse des quotas".to_string()
-    })?;
-    Ok((account, rate_limits))
+) -> Result<(Value, Value), QuotaError> {
+    Ok((
+        account.ok_or(QuotaError::Temporary)?,
+        rate_limits.ok_or(QuotaError::Temporary)?,
+    ))
 }
 
 // Locate the bundled desktop binary first while keeping CODEX_PATH available for development.
@@ -866,10 +883,6 @@ fn parse_quota(account: &Value, response: &Value) -> Result<ProviderQuota, Strin
     Ok(ProviderQuota {
         provider: ProviderId::Codex,
         plan: title_case(account["planType"].as_str().unwrap_or("Codex")),
-        account: account["email"]
-            .as_str()
-            .map(UiText::from)
-            .unwrap_or_else(|| UiText::message("generated.codexAccount")),
         windows,
         cost: credits,
         reset_offers: parse_reset_offers(response, crate::utils::now_ms()),
@@ -1017,6 +1030,27 @@ mod tests {
     }
 
     #[test]
+    fn logout_and_account_changes_disallow_previous_limits() {
+        let mut a = Scope::default();
+        let mut b = Scope::default();
+        bind_account(&json!({"account":{"email":"a@example.test"}}), &mut a).unwrap();
+        bind_account(&json!({"account":{"email":"b@example.test"}}), &mut b).unwrap();
+        assert!(a != b);
+        assert_eq!(
+            bind_account(&json!({"account":null}), &mut b),
+            Err(QuotaError::Access)
+        );
+        assert_eq!(
+            rpc_result(&mut json!({"error":{"message":"private","code":401}})),
+            Err(QuotaError::Access)
+        );
+        assert_eq!(
+            rpc_result(&mut json!({"error":{"message":"private","code":503}})),
+            Err(QuotaError::Temporary)
+        );
+    }
+
+    #[test]
     fn maps_current_single_global_rate_limit_response() {
         let account =
             json!({"account": {"type": "chatgpt", "email": "a@example.com", "planType": "pro"}});
@@ -1030,6 +1064,9 @@ mod tests {
             "credits": {"balance": "12.50"}
         }});
         let quota = parse_quota(&account, &limits).expect("valid current quota");
+        let serialized = serde_json::to_string(&quota).unwrap();
+        assert!(!serialized.contains("a@example.com"));
+        assert!(!serialized.contains("account"));
 
         assert_eq!(quota.windows.len(), 1);
         assert_eq!(quota.windows[0].id, "codex-global");
@@ -1256,7 +1293,7 @@ mod tests {
 
         let error = complete_quota_exchange(account, None).expect_err("missing rate limits");
 
-        assert!(error.contains("réponse des quotas"));
+        assert_eq!(error, QuotaError::Temporary);
     }
 
     #[test]
@@ -1367,16 +1404,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requiert la session Codex et son accès réseau authentifié"]
     async fn reads_live_account_quota() {
-        let quota = load_quota().await.expect("quota Codex actuel");
+        let quota = load_quota(&mut Scope::default())
+            .await
+            .expect("quota Codex actuel");
         assert!(!quota.windows.is_empty());
-        println!(
-            "Codex live usage: {:?}",
-            quota
-                .windows
-                .iter()
-                .map(|window| (&window.id, window.used_percent))
-                .collect::<Vec<_>>()
-        );
-        println!("Codex reset offers: {:?}", quota.reset_offers);
     }
 }

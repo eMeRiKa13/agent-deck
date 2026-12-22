@@ -158,7 +158,9 @@ describe('Agent dashboard', () => {
 
     expect(wrapper.text()).toContain('Codex')
     expect(wrapper.get('.refresh-error').attributes('role')).toBe('status')
-    expect(wrapper.get('.refresh-error').text()).toContain('base locale verrouillée')
+    expect(wrapper.get('.refresh-error').text()).toContain('La dernière actualisation a échoué')
+    expect(wrapper.text()).not.toContain('base locale verrouillée')
+    expect(wrapper.findAll('.quota-card__missing')).toHaveLength(3)
   })
 
   it('polls sessions without reloading or clearing the quotas', async () => {
@@ -198,7 +200,13 @@ describe('Agent dashboard', () => {
     const snapshot = await new DemoProviderAdapter().getSnapshot()
     vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot')
       .mockResolvedValueOnce(snapshot)
-      .mockResolvedValueOnce({ ...snapshot, quotas: snapshot.quotas.slice(1) })
+      .mockResolvedValueOnce({
+        ...snapshot,
+        providers: snapshot.providers.map((provider) => provider.id === 'codex'
+          ? { ...provider, reuseQuotaAtMs: snapshot.refreshedAtMs }
+          : provider),
+        quotas: snapshot.quotas.slice(1),
+      })
       .mockResolvedValueOnce(snapshot)
     const wrapper = mountApp()
     await flushPromises()
@@ -210,6 +218,71 @@ describe('Agent dashboard', () => {
     await refresh.trigger('click')
     await flushPromises()
     expect(wrapper.find('.quota-stale').exists()).toBe(false)
+  })
+
+  it('drops meters, offers and local plans without confirmation of the original reading', async () => {
+    const snapshot = await new DemoProviderAdapter().getSnapshot()
+    const providers = snapshot.providers.map((provider) => ({
+      ...provider,
+      error: { key: 'errors.quotaAccess', params: { provider: provider.name } },
+      reuseQuotaAtMs: provider.id === 'codex' ? snapshot.refreshedAtMs - 1 : undefined,
+    }))
+    const local = { ...snapshot.quotas[2]!, windows: [], cost: undefined }
+    vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot')
+      .mockResolvedValueOnce({ ...snapshot, quotas: [...snapshot.quotas.slice(0, 2), local] })
+      .mockResolvedValueOnce({ ...snapshot, providers, quotas: [] })
+    const wrapper = mountApp('en')
+    await flushPromises()
+    expect(wrapper.find('.quota-card__local-plan').exists()).toBe(true)
+    await wrapper.get('[data-refresh-control]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.quota-card__missing')).toHaveLength(3)
+    expect(wrapper.find('.quota-card__local-plan, .quota-stale, .quota-reset-offer, .quota-card__open').exists()).toBe(false)
+    expect(wrapper.get('[data-provider-filter="claude"]').attributes('title')).toContain('quota access denied')
+  })
+
+  it('expires stale readings ten minutes from measurement even with repeated failures and session polls', async () => {
+    vi.useFakeTimers()
+    const snapshot = await new DemoProviderAdapter().getSnapshot()
+    const getSnapshot = vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot')
+      .mockResolvedValueOnce(snapshot)
+      .mockImplementation(async (options) => ({
+        ...snapshot,
+        refreshedAtMs: Date.now(),
+        providers: snapshot.providers.map((provider) => options?.includeQuotas
+          ? { ...provider, reuseQuotaAtMs: snapshot.refreshedAtMs }
+          : provider),
+        quotas: [],
+      }))
+    const wrapper = mountApp()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(599_999)
+    expect(getSnapshot.mock.calls.filter(([options]) => options?.includeQuotas)).toHaveLength(5)
+    expect(wrapper.findAll('.quota-stale')).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(wrapper.findAll('.quota-card__missing')).toHaveLength(3)
+    expect(wrapper.find('.quota-reset-offer, .quota-stale, .usage-panel__date').exists()).toBe(false)
+  })
+
+  it('expires meters even when an IPC request never resolves', async () => {
+    vi.useFakeTimers()
+    const snapshot = await new DemoProviderAdapter().getSnapshot()
+    vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot')
+      .mockResolvedValueOnce(snapshot)
+      .mockImplementation(() => new Promise(() => {}))
+    const wrapper = mountApp()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(wrapper.findAll('.quota-card__missing')).toHaveLength(3)
+  })
+
+  it('redacts an initial IPC failure in English', async () => {
+    vi.spyOn(DemoProviderAdapter.prototype, 'getSnapshot').mockRejectedValueOnce('private@example.test')
+    const wrapper = mountApp('en')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Unable to read local data')
+    expect(wrapper.text()).not.toContain('private@example.test')
   })
 
   it('replaces Grok Build meters with the local plan until usage is available again', async () => {

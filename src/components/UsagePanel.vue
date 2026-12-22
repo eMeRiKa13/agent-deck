@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ChevronRightIcon, GiftIcon, InfoIcon } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useNow } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import PanelHeading from '@/components/PanelHeading.vue'
@@ -43,6 +43,9 @@ const cards = computed(() => props.providers.map(({ id, name }) => {
   }
 }))
 const selected = computed(() => cards.value.find((card) => card.id === selectedId.value))
+watch(selected, (card) => {
+  if (!card?.windows.length) selectedId.value = undefined
+})
 const lastUpdate = computed(() => {
   const times = cards.value.flatMap((card) => card.update ? [card.update.at] : [])
   if (!times.length) return null

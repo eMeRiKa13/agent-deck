@@ -1,16 +1,22 @@
 use std::{collections::HashMap, path::Path};
 
+use super::quota;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{
     domain::{
         ActivityGroup, ActivityItem, ActivityKind, ActivityStatus, AgentSession, ProviderId,
-        ProviderQuota, ProviderSessionDetails, ProviderSnapshot, QuotaWindow, SessionMetrics,
-        SessionStatus, TokenUsage, TokenUsageQuality, UiText, UsageCost,
+        ProviderQuota, ProviderSessionDetails, QuotaWindow, SessionMetrics, SessionStatus,
+        TokenUsage, TokenUsageQuality, UiText, UsageCost,
     },
-    providers::partial_snapshot,
+    providers::{
+        partial_snapshot,
+        quota::{QuotaError, Scope},
+        ProviderSnapshot,
+    },
     utils::{
         clamp_percent, event_timestamp_ms, home_dir, normalize_epoch_ms, project_name,
         reset_at_ms_from_iso, truncate,
@@ -18,34 +24,42 @@ use crate::{
 };
 
 // Load local history off the async runtime and treat remote quota access as optional data.
-pub async fn load(include_quotas: bool) -> Result<ProviderSnapshot, String> {
+pub(super) async fn load(include_quotas: bool) -> ProviderSnapshot {
     let (sessions, session_warning) = match tokio::task::spawn_blocking(load_sessions).await {
         Ok(Ok((sessions, warning))) => (Ok(sessions), warning),
         Ok(Err(error)) => (Err(error), None),
         Err(error) => (Err(format!("Lecture Cursor interrompue : {error}")), None),
     };
-    let mut quota = if include_quotas {
-        Some(load_quota().await)
+    let mut scope = Scope::default();
+    let quota = if include_quotas {
+        Some(load_quota(&mut scope).await)
     } else {
         None
     };
-    let mut warnings = Vec::from_iter(session_warning);
-    // Keep an active local plan visible if live usage cannot be read.
-    if let Some(Err(error)) = &quota {
-        let local = tokio::task::spawn_blocking(|| {
+    let mut snapshot = partial_snapshot(sessions, quota, scope);
+    snapshot.warning = session_warning.is_some();
+    // Never resurrect a local subscription after logout or denial.
+    if can_show_local_plan(&snapshot) {
+        snapshot.quota = tokio::task::spawn_blocking(|| {
             let connection = open_db(&db_path().ok()?).ok()?;
             active_plan(&connection)
         })
-        .await;
-        if let Ok(Some(plan)) = local {
-            warnings.push(error.clone());
-            quota = Some(Ok(plan));
+        .await
+        .ok()
+        .flatten();
+        if snapshot.quota.is_some() {
+            snapshot.scope = Scope::default();
         }
     }
-    let mut snapshot = partial_snapshot(sessions, quota)?;
-    warnings.extend(snapshot.warning);
-    snapshot.warning = (!warnings.is_empty()).then(|| warnings.join(" · "));
-    Ok(snapshot)
+    snapshot
+}
+
+fn can_show_local_plan(snapshot: &ProviderSnapshot) -> bool {
+    snapshot.scope != Scope::default()
+        && matches!(
+            snapshot.quota_error,
+            Some(QuotaError::Temporary | QuotaError::Invalid)
+        )
 }
 
 fn db_path() -> Result<std::path::PathBuf, String> {
@@ -519,68 +533,60 @@ fn load_bubbles(connection: &Connection, composer_id: &str) -> Result<CursorHist
     })
 }
 
-// Fetch usage and account metadata concurrently from Cursor's private authenticated endpoints.
-async fn load_quota() -> Result<ProviderQuota, String> {
+// A single request supplies all the plan and usage fields displayed by the dashboard.
+async fn load_quota(scope: &mut Scope) -> Result<ProviderQuota, QuotaError> {
     let stored = tokio::task::spawn_blocking(load_access_token)
         .await
-        .map_err(|_| "Lecture de la session Grok Build interrompue")??;
+        .map_err(|_| QuotaError::Access)?
+        .map_err(|_| QuotaError::Access)?;
     let token = access_token(stored).await?;
-    let payload = jwt_payload(&token)?;
-    let subject = payload["sub"]
-        .as_str()
-        .ok_or("Identité Cursor absente du jeton")?;
-    let user_id = subject
-        .split('|')
-        .next_back()
+    let cookie = session_cookie(&token, crate::utils::now_ms(), scope)?;
+    drop(token);
+    let request = quota::client()?
+        .get("https://cursor.com/api/usage-summary")
+        .header(reqwest::header::COOKIE, cookie);
+    let summary = quota::get_json(request).await?;
+    parse_quota(&summary).map_err(|_| QuotaError::Invalid)
+}
+
+fn session_cookie(
+    token: &str,
+    now: i64,
+    scope: &mut Scope,
+) -> Result<reqwest::header::HeaderValue, QuotaError> {
+    #[derive(serde::Deserialize)]
+    struct Claims<'a> {
+        sub: &'a str,
+        exp: Option<i64>,
+    }
+    let encoded = token.split('.').nth(1).ok_or(QuotaError::Access)?;
+    let decoded = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| QuotaError::Access)?,
+    );
+    let claims: Claims = serde_json::from_slice(&decoded).map_err(|_| QuotaError::Access)?;
+    if claims.exp.is_some_and(|exp| exp <= now / 1000) {
+        return Err(QuotaError::Access);
+    }
+    let user_id = claims
+        .sub
+        .rsplit('|')
+        .next()
         .filter(|value| !value.is_empty())
-        .ok_or("Identité Cursor invalide")?;
+        .ok_or(QuotaError::Access)?;
     if !user_id
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
     {
-        return Err("Identité Grok Build invalide".to_string());
+        return Err(QuotaError::Access);
     }
-    let mut cookie = reqwest::header::HeaderValue::from_str(&format!(
-        "WorkosCursorSessionToken={user_id}%3A%3A{token}"
-    ))
-    .map_err(|_| "Session Grok Build invalide")?;
+    scope.bind(claims.sub);
+    let value = Zeroizing::new(format!("WorkosCursorSessionToken={user_id}%3A%3A{token}"));
+    let mut cookie =
+        reqwest::header::HeaderValue::from_str(&value).map_err(|_| QuotaError::Access)?;
     cookie.set_sensitive(true);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|error| error.to_string())?;
-
-    let summary_request = client
-        .get("https://cursor.com/api/usage-summary")
-        .header("accept", "application/json")
-        .header("cookie", cookie.clone())
-        .send();
-    let account_request = client
-        .get("https://cursor.com/api/auth/me")
-        .header("accept", "application/json")
-        .header("cookie", cookie)
-        .send();
-    let (summary_response, account_response) = tokio::join!(summary_request, account_request);
-    let summary_response =
-        summary_response.map_err(|error| format!("Quotas Cursor injoignables : {error}"))?;
-    if !summary_response.status().is_success() {
-        return Err(format!(
-            "Quotas Cursor : HTTP {}",
-            summary_response.status()
-        ));
-    }
-    let summary: Value = summary_response
-        .json()
-        .await
-        .map_err(|error| error.to_string())?;
-    let account = match account_response {
-        Ok(response) if response.status().is_success() => {
-            response.json::<Value>().await.unwrap_or_default()
-        }
-        _ => Value::Null,
-    };
-    parse_quota(&summary, &account)
+    Ok(cookie)
 }
 
 // Empty windows mean a local plan only, never a measured zero-percent quota.
@@ -603,7 +609,6 @@ fn active_plan(connection: &Connection) -> Option<ProviderQuota> {
     Some(ProviderQuota {
         provider: ProviderId::Cursor,
         plan,
-        account: UiText::message("generated.cursorAccount"),
         windows: Vec::new(),
         cost: None,
         reset_offers: Vec::new(),
@@ -635,26 +640,33 @@ fn load_access_token() -> Result<String, String> {
 }
 
 // The IDE kept its original storage keys after the Grok Build rename.
-async fn access_token(stored: String) -> Result<String, String> {
+async fn access_token(stored: String) -> Result<Zeroizing<String>, QuotaError> {
+    let stored = Zeroizing::new(stored);
     let token = if let Some(encoded) = stored.strip_prefix("cursor-safe-storage:v1:") {
         #[cfg(target_os = "macos")]
         {
             use super::safe_storage::{self, DesktopApp};
-            let mut data = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| "Session Grok Build mal encodée")?;
+            let mut data = Zeroizing::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|_| QuotaError::Invalid)?,
+            );
             if !data.starts_with(b"v10") || data.len() < 19 || !(data.len() - 3).is_multiple_of(16)
             {
-                return Err("Format Grok Build inconnu".into());
+                return Err(QuotaError::Invalid);
             }
             let key = safe_storage::key(DesktopApp::Cursor).await?;
-            String::from_utf8(safe_storage::decrypt(&mut data, &key)?.to_vec())
-                .map_err(|_| "Session Grok Build illisible")?
+            let plain = safe_storage::decrypt(&mut data, &key).map_err(|_| QuotaError::Access)?;
+            Zeroizing::new(
+                std::str::from_utf8(plain)
+                    .map_err(|_| QuotaError::Access)?
+                    .to_owned(),
+            )
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = encoded;
-            return Err("Session Grok Build chiffrée non prise en charge".into());
+            return Err(QuotaError::Invalid);
         }
     } else {
         stored
@@ -667,22 +679,13 @@ async fn access_token(stored: String) -> Result<String, String> {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         })
     {
-        return Err("Format de session Grok Build invalide".into());
+        return Err(QuotaError::Invalid);
     }
     Ok(token)
 }
 
-// Decode only the JWT payload needed to derive Cursor's authenticated user identifier.
-fn jwt_payload(token: &str) -> Result<Value, String> {
-    let encoded = token.split('.').nth(1).ok_or("Jeton Cursor invalide")?;
-    let decoded = URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| "Jeton Cursor illisible")?;
-    serde_json::from_slice(&decoded).map_err(|_| "Payload Cursor invalide".to_string())
-}
-
 // Validate the private API shape before converting it into UI quota values.
-fn parse_quota(summary: &Value, account: &Value) -> Result<ProviderQuota, String> {
+fn parse_quota(summary: &Value) -> Result<ProviderQuota, String> {
     if !summary.is_object() {
         return Err("Réponse de quota Cursor invalide".to_string());
     }
@@ -764,10 +767,6 @@ fn parse_quota(summary: &Value, account: &Value) -> Result<ProviderQuota, String
             .as_str()
             .map(format_membership)
             .unwrap_or_else(|| "Grok Build".to_string()),
-        account: account["email"]
-            .as_str()
-            .map(UiText::from)
-            .unwrap_or_else(|| UiText::message("generated.cursorAccount")),
         windows,
         cost,
         reset_offers: Vec::new(),
@@ -786,6 +785,34 @@ fn format_membership(value: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_plan_requires_a_session_and_no_access_denial() {
+        let mut scope = Scope::default();
+        for error in [QuotaError::Invalid, QuotaError::Temporary] {
+            let missing = partial_snapshot(Ok(vec![]), Some(Err(error)), scope);
+            assert!(!can_show_local_plan(&missing));
+        }
+        scope.bind("test");
+        let denied = partial_snapshot(Ok(vec![]), Some(Err(QuotaError::Access)), scope);
+        assert!(!can_show_local_plan(&denied));
+        let outage = partial_snapshot(Ok(vec![]), Some(Err(QuotaError::Temporary)), scope);
+        assert!(can_show_local_plan(&outage));
+    }
+
+    #[test]
+    fn rejects_expired_sessions_and_keeps_cookie_headers_sensitive() {
+        let claims = URL_SAFE_NO_PAD.encode(br#"{"sub":"test|local","exp":10}"#);
+        let token = format!("fixture.{claims}.synthetic");
+        let mut scope = Scope::default();
+        assert!(session_cookie(&token, 9999, &mut scope)
+            .unwrap()
+            .is_sensitive());
+        assert_eq!(
+            session_cookie(&token, 10000, &mut scope).unwrap_err(),
+            QuotaError::Access
+        );
+    }
 
     #[tokio::test]
     async fn supports_legacy_tokens_and_rejects_malformed_sessions_before_keychain_access() {
@@ -829,10 +856,10 @@ mod tests {
     #[test]
     fn keeps_reported_zeroes_and_never_averages_different_allowances() {
         let mut summary = json!({"individualUsage": {"plan": {"limit": 2000}}});
-        assert!(parse_quota(&summary, &Value::Null).is_err());
+        assert!(parse_quota(&summary).is_err());
         summary["individualUsage"]["plan"]["autoPercentUsed"] = json!(0);
         summary["individualUsage"]["plan"]["apiPercentUsed"] = json!(60);
-        let quota = parse_quota(&summary, &Value::Null).unwrap();
+        let quota = parse_quota(&summary).unwrap();
         assert_eq!(quota.windows.len(), 2);
         assert_eq!(quota.windows[0].id, "cursor-auto");
         assert_eq!(quota.windows[0].used_percent, 0);
@@ -841,14 +868,11 @@ mod tests {
 
     #[test]
     fn parses_usage_summary() {
-        let quota = parse_quota(
-            &json!({
-                "membershipType": "pro",
-                "billingCycleEnd": "2030-01-31T00:00:00Z",
-                "individualUsage": {"plan": {"used": 1250, "limit": 2000, "totalPercentUsed": 62.5}}
-            }),
-            &json!({"email": "cursor@example.com"}),
-        )
+        let quota = parse_quota(&json!({
+            "membershipType": "pro",
+            "billingCycleEnd": "2030-01-31T00:00:00Z",
+            "individualUsage": {"plan": {"used": 1250, "limit": 2000, "totalPercentUsed": 62.5}}
+        }))
         .expect("valid Cursor quota");
         assert_eq!(quota.windows[0].used_percent, 63);
         assert_eq!(quota.plan, "Pro");
@@ -856,7 +880,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_usage_summary() {
-        assert!(parse_quota(&json!({}), &Value::Null).is_err());
+        assert!(parse_quota(&json!({})).is_err());
     }
 
     #[test]
@@ -968,7 +992,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "requiert la session Grok Build, le Trousseau et une lecture authentifiée"]
     async fn reads_live_build_quota() {
-        let quota = load_quota().await.expect("lecture du quota Grok Build");
+        let quota = load_quota(&mut Scope::default())
+            .await
+            .expect("lecture du quota Grok Build");
         assert!(!quota.windows.is_empty());
     }
 

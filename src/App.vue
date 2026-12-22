@@ -140,7 +140,7 @@ function openAbout() {
       <main class="dashboard-main">
         <div v-if="error" class="refresh-error" role="status" aria-live="polite">
           <CircleAlertIcon :size="17" aria-hidden="true" />
-          <span>{{ t('app.refreshError', { error }) }}</span>
+          <span>{{ t('app.refreshError') }}</span>
         </div>
 
         <div class="dashboard-workspace">
@@ -169,7 +169,7 @@ function openAbout() {
   </div>
 
   <div v-else-if="error" class="dashboard-loading">
-    {{ t('app.loadError', { error }) }}
+    {{ t('app.loadError') }}
   </div>
 
   <div v-else class="dashboard-loading">

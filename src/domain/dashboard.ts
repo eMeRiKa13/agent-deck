@@ -26,6 +26,7 @@ export interface ProviderDefinition {
   accent: string
   connected: boolean
   error?: UiText | null
+  reuseQuotaAtMs?: number
 }
 
 export interface TokenUsage {
@@ -54,13 +55,10 @@ export interface SessionMetrics {
 export interface SubagentSummary {
   id: string
   name: string
-  path?: string
   role?: string
   model?: string
   reasoningEffort?: string
   status: SessionStatus
-  updatedAtMs: number
-  tokenUsage?: TokenUsage
 }
 
 export type ProviderSessionDetails =
@@ -143,7 +141,6 @@ export interface ResetOffer {
 export interface ProviderQuota {
   provider: ProviderId
   plan: string
-  account: UiText
   windows: QuotaWindow[]
   cost?: UsageCost | null
   resetOffers?: ResetOffer[]

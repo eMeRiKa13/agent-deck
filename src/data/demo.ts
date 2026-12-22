@@ -111,13 +111,13 @@ function createSnapshot(): DashboardSnapshot {
     ],
     quotas: [
       {
-        provider: 'codex', plan: 'Pro', account: ui('generated.primaryAccount'),
+        provider: 'codex', plan: 'Pro',
         windows: [{ id: 'codex-global', label: ui('quota.weekly'), usedPercent: 39, resetAtMs: now + 4 * day }],
         cost: { kind: 'credits', value: 1313.06 },
         resetOffers: [{ count: 1, expiresAtMs: now + 20 * hour }],
       },
       {
-        provider: 'claude', plan: 'Max 20×', account: ui('generated.primaryAccount'),
+        provider: 'claude', plan: 'Max 20×',
         windows: [
           { id: 'claude-session', label: ui('quota.session'), usedPercent: 74, resetAtMs: now + 48 * minute },
           { id: 'claude-week', label: ui('quota.weekly'), usedPercent: 46, resetAtMs: now + 5 * day },
@@ -127,7 +127,7 @@ function createSnapshot(): DashboardSnapshot {
         resetOffers: [{ count: 1, expiresAtMs: now + 20 * hour }],
       },
       {
-        provider: 'cursor', plan: 'Pro', account: ui('generated.personalWorkspace'),
+        provider: 'cursor', plan: 'Pro',
         windows: [
           { id: 'cursor-plan', label: ui('quota.included'), usedPercent: 57, resetAtMs: now + 12 * day },
           { id: 'cursor-auto', label: ui('quota.autoModel'), usedPercent: 31, resetAtMs: now + 12 * day },

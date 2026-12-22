@@ -7,9 +7,11 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+use super::quota;
 use chrono::DateTime;
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 mod desktop;
@@ -17,10 +19,14 @@ mod desktop;
 use crate::{
     domain::{
         ActivityGroup, ActivityItem, ActivityKind, ActivityStatus, AgentSession, ProviderId,
-        ProviderQuota, ProviderSessionDetails, ProviderSnapshot, QuotaWindow, ResetOffer,
-        SessionMetrics, SessionStatus, TokenUsage, TokenUsageQuality, UiText, UsageCost,
+        ProviderQuota, ProviderSessionDetails, QuotaWindow, ResetOffer, SessionMetrics,
+        SessionStatus, TokenUsage, TokenUsageQuality, UiText, UsageCost,
     },
-    providers::partial_snapshot,
+    providers::{
+        partial_snapshot,
+        quota::{QuotaError, Scope},
+        ProviderSnapshot,
+    },
     utils::{
         clamp_percent, event_timestamp_ms, home_dir, normalize_epoch_ms, project_name,
         reset_at_ms_from_iso, truncate,
@@ -71,17 +77,18 @@ struct CachedSession {
 static SESSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
 
 // Load local history off the async runtime and treat remote quota access as optional data.
-pub async fn load(include_quotas: bool) -> Result<ProviderSnapshot, String> {
+pub(super) async fn load(include_quotas: bool) -> ProviderSnapshot {
     let sessions = match tokio::task::spawn_blocking(load_sessions).await {
         Ok(result) => result,
         Err(error) => Err(format!("Lecture Claude interrompue : {error}")),
     };
+    let mut scope = Scope::default();
     let quota = if include_quotas {
-        Some(load_quota().await)
+        Some(load_quota(&mut scope).await)
     } else {
         None
     };
-    partial_snapshot(sessions, quota)
+    partial_snapshot(sessions, quota, scope)
 }
 
 // Discover desktop and local-agent transcripts, then keep ten valid sessions.
@@ -695,89 +702,72 @@ fn message_text(content: &Value) -> String {
 }
 
 struct Credentials {
-    access_token: String,
+    access_token: Zeroizing<String>,
     plan: String,
 }
 
-// Read live Desktop usage first; historical samples no longer track the current limits API.
-async fn load_quota() -> Result<ProviderQuota, String> {
+// Once a Desktop store is present, even an empty or expired session is authoritative.
+async fn load_quota(scope: &mut Scope) -> Result<ProviderQuota, QuotaError> {
     #[cfg(target_os = "macos")]
-    let desktop_error = match desktop::load_quota().await {
-        Ok(quota) => return Ok(quota),
-        Err(error) => Some(error),
-    };
-    #[cfg(not(target_os = "macos"))]
-    let desktop_error: Option<String> = None;
-
-    let oauth = match load_credentials().await {
-        Ok(credentials) => load_oauth_quota(credentials).await,
-        Err(error) => Err(error),
-    };
-    oauth.map_err(|error| match desktop_error {
-        Some(desktop_error) => format!("{desktop_error} · secours OAuth : {error}"),
-        None => error,
-    })
-}
-
-// Fetch the private OAuth usage payload with a bounded request timeout.
-async fn load_oauth_quota(credentials: Credentials) -> Result<ProviderQuota, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client
-        .get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
-        .bearer_auth(&credentials.access_token)
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("accept", "application/json")
-        .header("user-agent", "claude-code/2.1.0")
-        .send()
+    if let Some(store) = tokio::task::spawn_blocking(desktop::read_cookie_store)
         .await
-        .map_err(|error| format!("Quotas Claude injoignables : {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("Quotas Claude : HTTP {}", response.status()));
+        .map_err(|_| QuotaError::Invalid)??
+    {
+        return desktop::load_quota(store, scope).await;
     }
-    let value: Value = response.json().await.map_err(|error| error.to_string())?;
-    parse_quota(&value, credentials.plan)
+
+    let credentials = load_credentials().await?;
+    scope.bind(("oauth", credentials.access_token.as_str()));
+    let request = quota::client()?
+        .get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
+        .bearer_auth(credentials.access_token.as_str())
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("user-agent", "claude-code/2.1.0");
+    drop(credentials.access_token);
+    let value = quota::get_json(request).await?;
+    parse_quota(&value, credentials.plan).map_err(|_| QuotaError::Invalid)
 }
 
-// Read OAuth credentials from Claude's local configuration without exposing the token to Vue.
-async fn load_credentials() -> Result<Credentials, String> {
-    let file = home_dir()?.join(".claude/.credentials.json");
-    let data = if file.exists() {
-        std::fs::read(&file).map_err(|error| error.to_string())?
-    } else if cfg!(target_os = "macos") {
-        let mut command = tokio::process::Command::new("/usr/bin/security");
-        command
-            .args([
-                "find-generic-password",
-                "-s",
-                "Claude Code-credentials",
-                "-w",
-            ])
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-            .await
-            .map_err(|_| "Délai dépassé pour le Trousseau Claude".to_string())?
-            .map_err(|error| format!("Trousseau Claude inaccessible : {error}"))?;
-        if !output.status.success() {
-            return Err("Identifiants OAuth Claude introuvables".to_string());
+async fn load_credentials() -> Result<Credentials, QuotaError> {
+    let file = home_dir()
+        .map_err(|_| QuotaError::Access)?
+        .join(".claude/.credentials.json");
+    let data = match std::fs::read(file) {
+        Ok(data) => Zeroizing::new(data),
+        #[cfg(target_os = "macos")]
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            super::safe_storage::oauth().await?
         }
-        output.stdout
-    } else {
-        return Err("Identifiants OAuth Claude introuvables".to_string());
+        Err(_) => return Err(QuotaError::Access),
     };
-    let value: Value =
-        serde_json::from_slice(&data).map_err(|_| "Identifiants Claude invalides".to_string())?;
-    let oauth = &value["claudeAiOauth"];
-    let access_token = oauth["accessToken"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("Jeton OAuth Claude absent")?
-        .to_string();
-    let plan = oauth["subscriptionType"]
-        .as_str()
-        .or_else(|| oauth["rateLimitTier"].as_str())
+    parse_credentials(&data, crate::utils::now_ms())
+}
+
+fn parse_credentials(data: &[u8], now: i64) -> Result<Credentials, QuotaError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Config {
+        claude_ai_oauth: OAuth,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OAuth {
+        access_token: String,
+        subscription_type: Option<String>,
+        rate_limit_tier: Option<String>,
+        expires_at: Option<i64>,
+    }
+    let oauth = serde_json::from_slice::<Config>(data)
+        .map_err(|_| QuotaError::Access)?
+        .claude_ai_oauth;
+    let access_token = Zeroizing::new(oauth.access_token);
+    if access_token.trim().is_empty() || oauth.expires_at.is_some_and(|at| at <= now) {
+        return Err(QuotaError::Access);
+    }
+    let plan = oauth
+        .subscription_type
+        .or(oauth.rate_limit_tier)
+        .as_deref()
         .map(format_plan)
         .unwrap_or_else(|| "Claude".to_string());
     Ok(Credentials { access_token, plan })
@@ -851,7 +841,6 @@ fn parse_quota(value: &Value, plan: String) -> Result<ProviderQuota, String> {
     Ok(ProviderQuota {
         provider: ProviderId::Claude,
         plan,
-        account: UiText::message("generated.claudeAccount"),
         windows,
         cost,
         reset_offers: parse_reset_offers(value, crate::utils::now_ms()),
@@ -961,6 +950,19 @@ fn format_plan(value: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rejects_expired_or_empty_oauth_without_using_refresh_credentials() {
+        let mut data = json!({"claudeAiOauth": {"accessToken": "synthetic", "expiresAt": 100,
+            "refreshToken": "ignored", "rateLimitTier": "pro"}});
+        assert!(parse_credentials(&serde_json::to_vec(&data).unwrap(), 99).is_ok());
+        assert!(matches!(
+            parse_credentials(&serde_json::to_vec(&data).unwrap(), 100),
+            Err(QuotaError::Access)
+        ));
+        data["claudeAiOauth"]["accessToken"] = json!(" ");
+        assert!(parse_credentials(&serde_json::to_vec(&data).unwrap(), 1).is_err());
+    }
 
     #[test]
     fn parses_oauth_windows() {
@@ -1170,16 +1172,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requiert la session Claude Desktop et son accès réseau authentifié"]
     async fn reads_live_desktop_quota() {
-        let quota = desktop::load_quota().await.expect("quota Claude Desktop");
+        let store = desktop::read_cookie_store().unwrap().unwrap();
+        let quota = desktop::load_quota(store, &mut Scope::default())
+            .await
+            .expect("quota Claude Desktop");
         assert!(!quota.windows.is_empty());
-        println!(
-            "Claude live usage: {:?}",
-            quota
-                .windows
-                .iter()
-                .map(|window| (&window.id, window.used_percent))
-                .collect::<Vec<_>>()
-        );
-        println!("Claude reset offers: {:?}", quota.reset_offers);
     }
 }

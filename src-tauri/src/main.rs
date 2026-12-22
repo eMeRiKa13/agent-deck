@@ -37,11 +37,11 @@ fn open_external_link(
     locale: String,
 ) -> Result<(), String> {
     let url = external_url(&link_id, &locale)
-        .ok_or_else(|| format!("external link is not allowed: {link_id} ({locale})"))?;
+        .ok_or_else(|| "External link is not allowed".to_string())?;
 
     app.opener()
         .open_url(url, None::<&str>)
-        .map_err(|error| error.to_string())
+        .map_err(|_| "Cannot open external link".to_string())
 }
 
 fn main() {

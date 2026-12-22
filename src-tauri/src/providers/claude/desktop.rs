@@ -2,11 +2,13 @@
 
 use std::{path::Path, time::Duration};
 
+use crate::providers::quota::{self, QuotaError, Scope};
 use crate::providers::safe_storage::{self, DesktopApp};
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE};
+use reqwest::header::{HeaderValue, COOKIE};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     domain::ProviderQuota,
@@ -25,38 +27,55 @@ struct StoredCookie {
     encrypted_value: Vec<u8>,
 }
 
-struct CookieStore {
+impl Drop for StoredCookie {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+pub(super) struct CookieStore {
     version: u32,
     cookies: Vec<StoredCookie>,
 }
 
 // A session belongs exclusively to Claude.app; no browser cookie stores are inspected.
 struct DesktopSession {
-    session_key: String,
+    session_key: Zeroizing<String>,
     organization: Option<String>,
 }
 
-pub(super) async fn load_quota() -> Result<ProviderQuota, String> {
-    let store = tokio::task::spawn_blocking(read_cookie_store)
-        .await
-        .map_err(|_| "Lecture de la session Claude Desktop interrompue".to_string())??;
-    let needs_key = store.cookies.iter().any(|cookie| cookie.value.is_empty());
-    let key = if needs_key {
-        safe_storage::key(DesktopApp::Claude).await?
-    } else {
-        [0; 16]
+pub(super) async fn load_quota(
+    store: CookieStore,
+    scope: &mut Scope,
+) -> Result<ProviderQuota, QuotaError> {
+    let session = {
+        let key = if store.cookies.iter().any(|cookie| cookie.value.is_empty()) {
+            safe_storage::key(DesktopApp::Claude).await?
+        } else {
+            Zeroizing::new([0; 16])
+        };
+        decode_session(&store, &key).map_err(|_| QuotaError::Access)?
     };
-    let session = decode_session(&store, &key)?;
-    fetch_quota(session).await
+    drop(store);
+    fetch_quota(session, scope).await
 }
 
-fn read_cookie_store() -> Result<CookieStore, String> {
-    let root = home_dir()?.join("Library/Application Support/Claude");
-    let path = [root.join("Network/Cookies"), root.join("Cookies")]
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or("Session Claude Desktop absente : ouvrir Claude et se connecter")?;
-    read_cookie_store_at(&path)
+pub(super) fn read_cookie_store() -> Result<Option<CookieStore>, QuotaError> {
+    let root = home_dir()
+        .map_err(|_| QuotaError::Access)?
+        .join("Library/Application Support/Claude");
+    desktop_store(&root)
+}
+
+fn desktop_store(root: &Path) -> Result<Option<CookieStore>, QuotaError> {
+    for path in [root.join("Network/Cookies"), root.join("Cookies")] {
+        if path.try_exists().map_err(|_| QuotaError::Access)? {
+            return read_cookie_store_at(&path)
+                .map(Some)
+                .map_err(|_| QuotaError::Access);
+        }
+    }
+    Ok(None)
 }
 
 fn read_cookie_store_at(path: &Path) -> Result<CookieStore, String> {
@@ -110,7 +129,7 @@ fn decode_cookie(cookie: &StoredCookie, version: u32, key: &[u8; 16]) -> Result<
     if !cookie.value.is_empty() {
         return Ok(cookie.value.clone());
     }
-    let mut buffer = cookie.encrypted_value.clone();
+    let mut buffer = Zeroizing::new(cookie.encrypted_value.clone());
     let plaintext = safe_storage::decrypt(&mut buffer, key)?;
     // Chromium 24+ binds every encrypted cookie to its host with a SHA-256 prefix.
     let plaintext = if version >= 24 {
@@ -131,7 +150,7 @@ fn decode_session(store: &CookieStore, key: &[u8; 16]) -> Result<DesktopSession,
         .iter()
         .find(|cookie| cookie.name == "sessionKey")
         .ok_or("Session Claude Desktop introuvable")?;
-    let session_key = decode_cookie(session, store.version, key)?;
+    let session_key = Zeroizing::new(decode_cookie(session, store.version, key)?);
     if session_key.is_empty()
         || !session_key
             .bytes()
@@ -144,8 +163,13 @@ fn decode_session(store: &CookieStore, key: &[u8; 16]) -> Result<DesktopSession,
         .iter()
         .find(|cookie| cookie.name == "lastActiveOrg")
         .map(|cookie| decode_cookie(cookie, store.version, key))
-        .transpose()?
-        .filter(|value| valid_organization_id(value));
+        .transpose()?;
+    if organization
+        .as_deref()
+        .is_some_and(|id| !valid_organization_id(id))
+    {
+        return Err("Organisation Claude Desktop invalide".into());
+    }
     Ok(DesktopSession {
         session_key,
         organization,
@@ -187,54 +211,43 @@ fn select_organization<'a>(
     )
 }
 
-async fn fetch_quota(session: DesktopSession) -> Result<ProviderQuota, String> {
-    let mut cookie = HeaderValue::from_str(&format!("sessionKey={}", session.session_key))
-        .map_err(|_| "Session Claude Desktop invalide")?;
+async fn fetch_quota(
+    session: DesktopSession,
+    scope: &mut Scope,
+) -> Result<ProviderQuota, QuotaError> {
+    let cookie_value = Zeroizing::new(format!("sessionKey={}", session.session_key.as_str()));
+    let mut cookie = HeaderValue::from_str(&cookie_value).map_err(|_| QuotaError::Access)?;
+    drop(cookie_value);
     cookie.set_sensitive(true);
-    let mut headers = HeaderMap::new();
-    headers.insert(COOKIE, cookie);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .default_headers(headers)
-        .user_agent("Agent Deck/0.1.0")
-        .build()
-        .map_err(|_| "Initialisation de la connexion Claude impossible")?;
-    let organizations = get_json(&client, "https://claude.ai/api/organizations").await?;
-    let organization = select_organization(&organizations, session.organization.as_deref())?;
+    let client = quota::client()?;
+    let request = |url: &str| {
+        client
+            .get(url)
+            .header(COOKIE, cookie.clone())
+            .header("user-agent", "Agent Deck/0.1.0")
+    };
+    if let Some(active) = &session.organization {
+        scope.bind(("desktop", session.session_key.as_str(), active.as_str()));
+    }
+    let organizations = quota::get_json(request("https://claude.ai/api/organizations")).await?;
+    let organization = select_organization(&organizations, session.organization.as_deref())
+        .map_err(|_| QuotaError::Ambiguous)?;
     let id = organization["uuid"]
         .as_str()
         .filter(|id| valid_organization_id(id))
-        .ok_or("Identifiant d’organisation Claude invalide")?;
+        .ok_or(QuotaError::Invalid)?;
+    scope.bind(("desktop", session.session_key.as_str(), id));
+    drop(session);
     let plan = organization["rate_limit_tier"]
         .as_str()
         .map(format_plan)
         .unwrap_or_else(|| "Claude App".to_string());
-    let value = get_json(
-        &client,
-        &format!("https://claude.ai/api/organizations/{id}/usage?cedar_ember=1"),
-    )
-    .await?;
-    parse_quota(&value, plan)
-}
-
-async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
-    let response = client
-        .get(url)
-        .header("accept", "application/json")
-        .send()
-        .await
-        .map_err(|_| "Quotas Claude Desktop injoignables".to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Quotas Claude Desktop : HTTP {}",
-            response.status()
-        ));
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| "Réponse de quota Claude Desktop invalide".to_string())
+    let usage = request(&format!(
+        "https://claude.ai/api/organizations/{id}/usage?cedar_ember=1"
+    ));
+    drop(organizations);
+    let value = quota::get_json(usage).await?;
+    parse_quota(&value, plan).map_err(|_| QuotaError::Invalid)
 }
 
 #[cfg(test)]
@@ -264,6 +277,33 @@ mod tests {
             value: String::new(),
             encrypted_value,
         }
+    }
+
+    #[test]
+    fn oauth_only_when_both_desktop_stores_are_absent() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-deck-claude-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        assert!(matches!(desktop_store(&root), Ok(None)));
+        std::fs::write(root.join("Cookies"), b"invalid").unwrap();
+        assert!(matches!(desktop_store(&root), Err(QuotaError::Access)));
+        std::fs::remove_file(root.join("Cookies")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_active_organization_cannot_select_another_account() {
+        let mut org = cookie_fixture(COOKIE_HOST, 24);
+        org.name = "lastActiveOrg".into();
+        org.value = "invalid".into();
+        let store = CookieStore {
+            version: 24,
+            cookies: vec![cookie_fixture(COOKIE_HOST, 24), org],
+        };
+        assert!(decode_session(&store, &[7; 16]).is_err());
     }
 
     #[test]
@@ -318,7 +358,10 @@ mod tests {
         let store = read_cookie_store_at(&path).unwrap();
         assert_eq!(store.cookies.len(), 1);
         assert_eq!(
-            decode_session(&store, &[0; 16]).unwrap().session_key,
+            decode_session(&store, &[0; 16])
+                .unwrap()
+                .session_key
+                .as_str(),
             "test-session"
         );
         drop(connection);

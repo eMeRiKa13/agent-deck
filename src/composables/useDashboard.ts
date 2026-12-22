@@ -1,6 +1,6 @@
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useTimeoutPoll } from '@vueuse/core'
+import { useEventListener, useTimeoutPoll } from '@vueuse/core'
 import { createProviderAdapter } from '@/data/tauri'
 import type { QuotaUpdate } from '@/domain/usage'
 import type { AgentSession, DashboardSnapshot, ProviderId, SessionStatus, UiText } from '@/domain/dashboard'
@@ -10,32 +10,7 @@ import { localeTag, translateUiText } from '@/i18n/format'
 const POLLING_INTERVAL_MS = 15_000
 const QUOTA_POLLING_INTERVAL_MS = 120_000
 
-// Retain the last known quotas and their warning while a lightweight session poll is running.
-function mergeDashboardSnapshot(
-  previous: DashboardSnapshot | null,
-  next: DashboardSnapshot,
-  includeQuotas: boolean,
-  quotaErrors: ReadonlyMap<ProviderId, UiText>,
-): DashboardSnapshot {
-  if (!previous) return next
-
-  const nextQuotaProviders = new Set(next.quotas.map((quota) => quota.provider))
-  const preservedQuotas = previous.quotas.filter((quota) => !nextQuotaProviders.has(quota.provider))
-  const providers = includeQuotas
-    ? next.providers
-    : next.providers.map((provider) => {
-        const quotaError = quotaErrors.get(provider.id)
-        return !provider.error && quotaError
-          ? { ...provider, error: quotaError }
-          : provider
-      })
-
-  return {
-    ...next,
-    providers,
-    quotas: [...next.quotas, ...preservedQuotas],
-  }
-}
+const MAX_QUOTA_AGE_MS = 10 * 60_000
 
 export function useDashboard() {
   const adapter = createProviderAdapter()
@@ -48,7 +23,7 @@ export function useDashboard() {
   const search = ref('')
   const statusFilter = ref<SessionStatus[]>([])
   const refreshing = ref(false)
-  const error = ref<string | null>(null)
+  const error = ref(false)
   let pendingLoad: Promise<void> | null = null
   let pendingLoadIncludesQuotas = false
   let queuedQuotaLoad: Promise<void> | null = null
@@ -92,33 +67,86 @@ export function useDashboard() {
         .length ?? 0,
   )
 
-  // Merge lightweight session refreshes without discarding the slower quota state.
+  // Expire even if the next IPC request hangs or the display has just woken up.
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+  let lastFullRefresh = 0
+
+  function expireQuotas() {
+    clearTimeout(expiryTimer)
+    if (!snapshot.value || disposed) return
+    const now = Date.now()
+    let remaining = Infinity
+    const valid = snapshot.value.quotas.filter(({ provider }) => {
+      const age = now - (quotaUpdates.value[provider]?.at ?? lastFullRefresh)
+      if (age >= 0 && age < MAX_QUOTA_AGE_MS) {
+        remaining = Math.min(remaining, MAX_QUOTA_AGE_MS - age)
+        return true
+      }
+      delete quotaUpdates.value[provider]
+      return false
+    })
+    if (valid.length !== snapshot.value.quotas.length) snapshot.value.quotas = valid
+    if (Number.isFinite(remaining)) expiryTimer = setTimeout(expireQuotas, remaining)
+  }
+
+  useEventListener(document, 'visibilitychange', expireQuotas)
+  useEventListener(window, 'focus', expireQuotas)
+  onScopeDispose(() => {
+    disposed = true
+    clearTimeout(expiryTimer)
+  })
+
+  function mergeQuotas(next: DashboardSnapshot): DashboardSnapshot {
+    const quotas = [...next.quotas]
+    const updates: Partial<Record<ProviderId, QuotaUpdate>> = {}
+    lastFullRefresh = next.refreshedAtMs
+    quotaErrors.clear()
+    for (const provider of next.providers) {
+      const id = provider.id
+      const fresh = next.quotas.find((item) => item.provider === id)
+      if (fresh?.windows.length) {
+        updates[id] = { at: lastFullRefresh, stale: false }
+        continue
+      }
+      if (provider.error) quotaErrors.set(id, provider.error)
+      // A local plan is never a measurement. Reuse requires Rust's explicit
+      // confirmation of the exact last reading for the same account.
+      const previous = quotaUpdates.value[id]
+      if (fresh || !previous || provider.reuseQuotaAtMs !== previous.at) continue
+      const cached = snapshot.value?.quotas.find((item) => item.provider === id)
+      if (cached?.windows.length) {
+        quotas.push(cached)
+        updates[id] = { at: previous.at, stale: true }
+      }
+    }
+    quotaUpdates.value = updates
+    return { ...next, quotas }
+  }
+
   async function performLoad(includeQuotas: boolean) {
-    error.value = null
+    error.value = false
     try {
-      const nextSnapshot = await adapter.getSnapshot({ includeQuotas })
-      if (includeQuotas) {
-        nextSnapshot.providers.forEach((provider) => {
-          const previous = quotaUpdates.value[provider.id]
-          const quota = nextSnapshot.quotas.find((item) => item.provider === provider.id)
-          if (quota?.windows.length) {
-            quotaUpdates.value[provider.id] = { at: nextSnapshot.refreshedAtMs, stale: false }
-            quotaErrors.delete(provider.id)
-          } else {
-            // A local plan replaces the previous account's meters, but is not a measurement.
-            if (quota) delete quotaUpdates.value[provider.id]
-            else if (previous) previous.stale = true
-            if (provider.error) quotaErrors.set(provider.id, provider.error)
-            else quotaErrors.delete(provider.id)
-          }
-        })
+      const next = await adapter.getSnapshot({ includeQuotas })
+      if (disposed) return
+      snapshot.value = includeQuotas ? mergeQuotas(next) : {
+        ...next,
+        providers: next.providers.map((provider) => ({
+          ...provider,
+          error: provider.error ?? quotaErrors.get(provider.id),
+        })),
+        quotas: snapshot.value?.quotas ?? [],
       }
-      snapshot.value = mergeDashboardSnapshot(snapshot.value, nextSnapshot, includeQuotas, quotaErrors)
-    } catch (reason) {
-      if (includeQuotas) {
-        for (const update of Object.values(quotaUpdates.value)) update.stale = true
+    } catch {
+      // A failed full IPC exchange cannot confirm account continuity.
+      if (includeQuotas && snapshot.value) {
+        snapshot.value.quotas = []
+        quotaUpdates.value = {}
+        quotaErrors.clear()
       }
-      error.value = reason instanceof Error ? reason.message : String(reason)
+      error.value = true
+    } finally {
+      expireQuotas()
     }
   }
 
@@ -176,6 +204,7 @@ export function useDashboard() {
 
   onMounted(async () => {
     await load(true)
+    if (disposed) return
     resumeSessionPolling()
     resumeQuotaPolling()
   })

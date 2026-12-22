@@ -41,13 +41,16 @@ Agent Deck has no account system and no dedicated cloud service. Its Rust adapte
 | Provider | Conversations | Usage |
 | --- | --- | --- |
 | Codex | `~/.codex/state_5.sqlite` and JSONL rollouts | The `codex app-server` bundled with the Codex app |
-| Claude | `~/.claude/projects` and Claude Desktop session metadata | Live Claude Desktop usage using its signed-in session, with Anthropic OAuth as fallback |
+| Claude | `~/.claude/projects` and Claude Desktop session metadata | Live Claude Desktop usage, or Anthropic OAuth when no Desktop cookie store exists |
 | Grok Build | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | Usage summary using the existing local session |
 
 Local databases are opened in read-only mode. Conversation titles, summaries,
 activity, project names, and usage measurements are serialized to the local Vue
 interface for display. Credentials and tokens remain in the Rust backend and
-are never serialized to Vue or written by Agent Deck.
+are never serialized to Vue or written by Agent Deck. The quota contract excludes
+account email addresses. Subagent summaries omit internal paths, timestamps and
+token counts. Provider errors use fixed messages in the interface. Raw provider
+errors are discarded before logging or serialization.
 
 > These local formats are implementation details rather than stable public APIs. Updates to Codex, Claude, or Grok Build may require adapter changes.
 
@@ -60,10 +63,12 @@ to retrieve account and quota information:
 | Provider | Destination | Purpose |
 | --- | --- | --- |
 | Codex | The local `codex app-server` process | Read the authenticated account and rate limits. The Codex process manages its own provider connection. |
-| Claude | `https://api.anthropic.com/api/oauth/usage` | Read OAuth usage windows when local credentials are available. |
+| Claude | `https://api.anthropic.com/api/oauth/usage` | Read usage when the Desktop cookie store is absent and local OAuth credentials are available. |
 | Claude Desktop | `https://claude.ai/api/organizations` and `/api/organizations/{id}/usage` | Read the active Desktop organization's current limits using its existing session. |
-| Grok Build | `https://cursor.com/api/usage-summary` and `https://cursor.com/api/auth/me` | Read plan usage and account metadata using the existing local session. |
+| Grok Build | `https://cursor.com/api/usage-summary` | Read plan usage using the existing local session. |
 
+Direct quota requests use HTTPS, reject redirects and time out after 15 seconds
+per request. Agent Deck sends no conversation content in these requests.
 The About panel can open allow-listed GitHub, Enchanter, and Corsair pages after
 you select their links. The Vue frontend cannot initiate arbitrary external
 connections.
@@ -71,8 +76,9 @@ connections.
 Grok Build (formerly Cursor) still uses the Cursor storage directory. For an
 encrypted IDE session, macOS may ask for access to **Cursor Safe Storage**.
 The Rust adapter uses only the active access token and never refreshes it.
-If usage is unavailable, an active plan reported by the IDE is labeled as local
-data, without showing estimated percentages or a new measurement time.
+When a usage request fails without a sign-out or access denial, the IDE's
+active local plan can replace the meters. The card labels this plan as local
+and omits percentages and measurement times.
 
 On macOS, live Claude Desktop usage reads only the `sessionKey` and
 `lastActiveOrg` cookies from Claude's own cookie database, opened read-only.
@@ -81,6 +87,14 @@ first refresh. Cookie decryption stays in Rust, and no credentials are saved by
 Agent Deck or exposed to Vue. The selected organization is checked against the
 authenticated session; multiple organizations without an active selection are
 reported as unavailable rather than guessed. Browser cookie stores are not used.
+
+On macOS, only the absence of both Desktop cookie stores enables the Claude
+Code OAuth fallback. An unreadable database, missing or expired session,
+ambiguous organization, denied access or network failure never triggers
+a switch to another account. OAuth reads the local credentials file or, if
+absent, the **Claude Code-credentials** Keychain item. Agent Deck does not
+refresh OAuth tokens. A failed Keychain read pauses retries for that item for
+ten minutes in the running process, including manual refreshes.
 
 Claude's current `limits[]` measurements take precedence over legacy usage
 fields. The Desktop `plan-usage-history.json` file is no longer used for quotas,
@@ -92,7 +106,15 @@ Usage percentages consistently mean **used**, with a live countdown until each
 provider-reported reset. Exact dates, credits, costs, and model-specific limits
 are available by tapping a provider to open its read-only detail panel. Claude’s
 Fable limit stays visible alongside the weekly quota when reported. Missing quotas
-are marked unavailable, and cached readings are flagged if a quota refresh fails.
+are marked unavailable. An interrupted provider request can reuse a marked
+reading for up to ten minutes from its original refresh if Rust can match
+the current account or session and, for Claude Desktop, the organization.
+Rust keeps a process-local comparison value and sends only the matching
+timestamp to the interface. A full refresh clears old measurements on sign-out,
+access denial, unknown or changed identity, or a failed IPC exchange. A new
+successful reading replaces the previous one. Session-only polls do not check
+account status or extend the lifetime of a reading.
+
 Codex windows are named from their actual
 duration; Grok Build's monthly model allowances share the reported billing-cycle end.
 

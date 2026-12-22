@@ -101,6 +101,8 @@ pub struct ProviderDefinition {
     pub accent: &'static str,
     pub connected: bool,
     pub error: Option<UiText>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reuse_quota_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,17 +167,12 @@ pub struct SubagentSummary {
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     pub status: SessionStatus,
-    pub updated_at_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token_usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -305,7 +302,6 @@ pub struct ResetOffer {
 pub struct ProviderQuota {
     pub provider: ProviderId,
     pub plan: String,
-    pub account: UiText,
     pub windows: Vec<QuotaWindow>,
     pub cost: Option<UsageCost>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -319,13 +315,6 @@ pub struct DashboardSnapshot {
     pub sessions: Vec<AgentSession>,
     pub quotas: Vec<ProviderQuota>,
     pub refreshed_at_ms: i64,
-}
-
-#[derive(Debug, Default)]
-pub struct ProviderSnapshot {
-    pub sessions: Vec<AgentSession>,
-    pub quota: Option<ProviderQuota>,
-    pub warning: Option<String>,
 }
 
 #[cfg(test)]
@@ -368,6 +357,7 @@ mod tests {
                 short_name: "CX",
                 accent: "#111111",
                 connected: true,
+                reuse_quota_at_ms: None,
                 error: Some(UiText::message("errors.providerPartial")),
             }],
             sessions: vec![AgentSession {
@@ -413,7 +403,6 @@ mod tests {
             quotas: vec![ProviderQuota {
                 provider: ProviderId::Codex,
                 plan: "Plus".to_string(),
-                account: UiText::from("codex@example.com"),
                 windows: vec![QuotaWindow {
                     id: "codex-global".to_string(),
                     label: UiText::message("quota.global"),
@@ -481,7 +470,6 @@ mod tests {
                 "quotas": [{
                     "provider": "codex",
                     "plan": "Plus",
-                    "account": "codex@example.com",
                     "windows": [{
                         "id": "codex-global",
                         "label": {"key": "quota.global"},
