@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+.pnpm-store/
+__pycache__/
 
 # Frontend build and test output
 dist/

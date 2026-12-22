@@ -195,15 +195,20 @@ Run the Rust checks:
 
 ```bash
 PATH="$HOME/.cargo/bin:$PATH" cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-PATH="$HOME/.cargo/bin:$PATH" cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path src-tauri/Cargo.toml
+PATH="$HOME/.cargo/bin:$PATH" cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+PATH="$HOME/.cargo/bin:$PATH" cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Build the desktop application:
+Compile the desktop application without creating an installer.
 
 ```bash
-pnpm build:desktop
+pnpm build:desktop --ci --no-bundle -- --locked
 ```
+
+[CI](./.github/workflows/ci.yml) runs these checks on pushes to `main` and pull
+requests. The Monday security run and manual **Run workflow** option run only
+the dependency and Tauri advisory checks. See [Security maintenance](./SECURITY.md#security-maintenance)
+for local audit commands, the review process and Dependabot settings.
 
 Cargo keeps compiled dependencies and incremental build caches in `src-tauri/target/`.
 The directory is ignored by Git and can be safely regenerated. If it grows
@@ -218,10 +223,13 @@ omit debug symbols from third-party dependencies to limit future growth. Use
 `CARGO_PROFILE_DEV_DEBUG=2` temporarily when a native debugging session needs
 full symbols.
 
-Smoke tests that inspect installed application data are ignored by default. Run them explicitly with:
+The default test suite uses synthetic data. The following optional smoke tests
+access real conversation history and provider sessions, can contact providers
+and may prompt for Keychain access. Keep them out of CI and routine verification.
+Run them only with explicit permission on the relevant Mac.
 
 ```bash
-PATH="$HOME/.cargo/bin:$PATH" cargo test --manifest-path src-tauri/Cargo.toml -- --ignored
+PATH="$HOME/.cargo/bin:$PATH" cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored
 ```
 
 ## Project structure
